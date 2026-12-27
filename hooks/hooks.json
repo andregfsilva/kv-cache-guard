@@ -1,5 +1,5 @@
 {
-  "description": "Mechanical KV-cache CAS deduplication, automatic argument bounding, and lossless compaction working-set restoration",
+  "description": "Mechanical KV-cache CAS deduplication, automatic argument bounding, and working-set metadata restoration",
   "hooks": {
     "SessionStart": [
       {

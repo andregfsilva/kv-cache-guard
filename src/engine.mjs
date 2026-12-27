@@ -1,4 +1,4 @@
-// Shared Mechanical KV-Cache & Context Engine (v1.1) for Claude Code, Antigravity (AGY), and Pi.
+// Shared Mechanical KV-Cache & Context Engine (v1.1.1) for Claude Code, Antigravity (AGY), and Pi.
 //
 // Correct-by-Design Properties:
 // 1. Purely Mechanical Harness Control: Zero prose rules, zero subagent lectures, zero user
@@ -10,7 +10,7 @@
 //    per session epoch across relative, absolute, ~, MSYS /c/..., and compound `cd <dir> && ...`
 //    shell reads (`cat`, `Get-Content`, `head -n`, `sed -n 'a,bp'`), plus workspace-mutation-keyed
 //    `Grep` queries and `WebFetch` URLs.
-// 3. Vision & Browser Payload Bounding (97.3% of raw trace bytes): Automatically bounds omitted
+// 3. Vision & Browser Payload Bounding: Automatically bounds omitted
 //    AGY image reads to `MediaResolution: "medium"`, bounds unscaled `claude-in-chrome` screenshots
 //    (`computer` and `browser_batch`) to `scale: 0.5`, and counts ephemeral browser poll frames as
 //    dead weight D_t in the ski-rental ledger.
@@ -19,7 +19,7 @@
 //    calls overrides any CAS short-circuit once automatically.
 // 5. Online Ski-Rental + 5m-TTL Economics: Separates context C_t into live working-set B_t and
 //    dead prefix weight D_t, driving programmatic compaction (Pi ctx.compact + CacheWarmer stop)
-//    and lossless post-compaction Working-Set restoration (Claude SessionStart[compact] + Pi).
+//    and post-compaction Working-Set metadata restoration (Claude SessionStart[compact] + Pi).
 // 6. Single Owner, Crash-Safe, Bounded, Zero Regex: Append-only event log compacted atomically via
 //    temp+rename under ~/.cache/kv-cache-guard, capped to 64 sessions and 48 spill files.
 
@@ -49,6 +49,9 @@ const WEBFETCH_TTL_MS = 15 * 60 * 1000;
 const BASE_SYS_TOKENS = 18_000;
 const HARD_EPOCH_CEILING = 98_000;
 const MAX_SESSIONS_KEPT = 64;
+// Property: resident and edited ledgers cannot exceed fixed bounds; oldest turn entries are evicted.
+const MAX_RESIDENT_FILES = 128;
+const MAX_EDITED_FILES = 128;
 const MAX_SPILL_FILES = 48;
 const COMPACT_EVENT_THRESHOLD = 240;
 
@@ -102,6 +105,8 @@ function bumpGlobalMetrics(delta) {
     ttlExpiriesObserved: 0,
     autoCompactionsTriggered: 0,
     workingSetsRestored: 0,
+    observedCost: 0,
+    observedCostTurns: 0,
   });
   for (const [k, v] of Object.entries(delta)) {
     if (typeof v === "number") current[k] = (Number(current[k]) || 0) + v;
@@ -195,6 +200,8 @@ function emptySnapshot(harness, sessionId, cwd) {
       tokensSavedEst: 0,
       projectedOutputs: 0,
       projectedCharsSaved: 0,
+      observedCost: null,
+      observedCostTurns: 0,
     },
   };
 }
@@ -229,6 +236,92 @@ function rangesCover(ranges, target) {
   return false;
 }
 
+function removeResidentFile(state, key) {
+  const resident = state.residentFiles?.[key];
+  if (!resident) return;
+  const tokens = resident.estTokens || 0;
+  state.deadPrefixTokens += tokens;
+  // Old snapshots have no accounting field; treating them as live text never understates live text.
+  const accounting = resident.accounting || "liveWorkingSetTokens";
+  if (accounting === "ephemeralVisionTokens") {
+    state.ephemeralVisionTokens = Math.max(0, (state.ephemeralVisionTokens || 0) - tokens);
+  } else {
+    state.liveWorkingSetTokens = Math.max(BASE_SYS_TOKENS, state.liveWorkingSetTokens - tokens);
+  }
+  delete state.residentFiles[key];
+}
+
+function evictOldestEntry(table, maxEntries, onEvict) {
+  const keys = Object.keys(table || {});
+  if (keys.length <= maxEntries) return;
+  keys.sort((a, b) => {
+    const byTurn = (Number(table[a].turnSeq) || 0) - (Number(table[b].turnSeq) || 0);
+    return byTurn || a.localeCompare(b);
+  });
+  for (const key of keys.slice(0, keys.length - maxEntries)) {
+    if (onEvict) onEvict(key);
+    else delete table[key];
+  }
+}
+
+function pruneSessionGroups() {
+  try {
+    const groups = new Map();
+    for (const entry of fs.readdirSync(SESSIONS_DIR, { withFileTypes: true })) {
+      if (!entry.isFile() || entry.name.includes(".tmp.")) continue;
+      let stem = null;
+      for (const suffix of [".snap.json", ".events.jsonl", ".workingset.md"]) {
+        if (entry.name.endsWith(suffix)) {
+          stem = entry.name.slice(0, -suffix.length);
+          break;
+        }
+      }
+      if (!stem) continue;
+      const full = path.join(SESSIONS_DIR, entry.name);
+      const stat = fs.statSync(full, { throwIfNoEntry: false });
+      const group = groups.get(stem) || { newest: 0, files: [] };
+      group.newest = Math.max(group.newest, stat?.mtimeMs || 0);
+      group.files.push(full);
+      groups.set(stem, group);
+    }
+    const stale = [...groups.entries()]
+      .sort((a, b) => b[1].newest - a[1].newest || a[0].localeCompare(b[0]))
+      .slice(MAX_SESSIONS_KEPT);
+    for (const [, group] of stale) {
+      for (const full of group.files) {
+        try { fs.rmSync(full, { force: true }); } catch {}
+      }
+    }
+  } catch {}
+}
+
+function isSnapshotMap(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function normalizeSnapshot(raw, harness, sessionId, cwd) {
+  if (!isSnapshotMap(raw)) throw new TypeError("session snapshot must be an object");
+  const defaults = emptySnapshot(harness, sessionId, cwd);
+  const snapshot = { ...defaults, ...raw };
+  for (const key of ["residentFiles", "residentQueries", "residentUrls", "recentRefusals", "editedFiles"]) {
+    snapshot[key] = isSnapshotMap(raw[key]) ? { ...defaults[key], ...raw[key] } : { ...defaults[key] };
+  }
+  snapshot.userPrompts = Array.isArray(raw.userPrompts) ? [...raw.userPrompts] : [...defaults.userPrompts];
+  snapshot.recentErrors = Array.isArray(raw.recentErrors) ? [...raw.recentErrors] : [...defaults.recentErrors];
+  snapshot.stats = isSnapshotMap(raw.stats) ? { ...defaults.stats, ...raw.stats } : { ...defaults.stats };
+  for (const [key, resident] of Object.entries(snapshot.residentFiles)) {
+    if (!isSnapshotMap(resident)) {
+      delete snapshot.residentFiles[key];
+      continue;
+    }
+    snapshot.residentFiles[key] = { ...resident, accounting: resident.accounting === "ephemeralVisionTokens" ? resident.accounting : "liveWorkingSetTokens" };
+  }
+  // Restored ledgers use the same deterministic oldest-first bounds as live insertion.
+  evictOldestEntry(snapshot.editedFiles, MAX_EDITED_FILES);
+  evictOldestEntry(snapshot.residentFiles, MAX_RESIDENT_FILES, (key) => removeResidentFile(snapshot, key));
+  return snapshot;
+}
+
 function applyEvent(state, ev) {
   if (!ev || typeof ev !== "object") return;
   switch (ev.type) {
@@ -259,8 +352,7 @@ function applyEvent(state, ev) {
       state.toolSeq = (state.toolSeq || 0) + 1;
       const prev = state.residentFiles[ev.key];
       if (prev && (prev.mtimeMs !== ev.mtimeMs || prev.size !== ev.size)) {
-        state.deadPrefixTokens += prev.estTokens || 0;
-        state.liveWorkingSetTokens = Math.max(BASE_SYS_TOKENS, state.liveWorkingSetTokens - (prev.estTokens || 0));
+        removeResidentFile(state, ev.key);
       }
       const sameVersion = Boolean(prev && prev.mtimeMs === ev.mtimeMs && prev.size === ev.size);
       const mergedRanges = mergeRanges(sameVersion ? prev.ranges : [], ev.range);
@@ -273,10 +365,12 @@ function applyEvent(state, ev) {
         size: ev.size,
         ranges: mergedRanges,
         estTokens: (sameVersion ? prev.estTokens : 0) + addedTokens,
+        accounting: sameVersion ? (prev.accounting || "liveWorkingSetTokens") : (ev.isImage ? "ephemeralVisionTokens" : "liveWorkingSetTokens"),
         turnSeq: state.toolSeq,
       };
+      evictOldestEntry(state.residentFiles, MAX_RESIDENT_FILES, (key) => removeResidentFile(state, key));
       // Images read for inspection decay into ephemeral dead weight after turn admission
-      if (ev.isImage) {
+      if (state.residentFiles[ev.key].accounting === "ephemeralVisionTokens") {
         state.ephemeralVisionTokens = (state.ephemeralVisionTokens || 0) + addedTokens;
       } else {
         state.liveWorkingSetTokens += addedTokens;
@@ -341,17 +435,15 @@ function applyEvent(state, ev) {
       state.mutationGen = (state.mutationGen || 0) + 1;
       state.residentQueries = {};
       const prev = state.residentFiles[ev.key];
-      if (prev) {
-        state.deadPrefixTokens += prev.estTokens || 0;
-        state.liveWorkingSetTokens = Math.max(BASE_SYS_TOKENS, state.liveWorkingSetTokens - (prev.estTokens || 0));
-        delete state.residentFiles[ev.key];
-      }
+      if (prev) removeResidentFile(state, ev.key);
       delete state.recentRefusals[ev.key];
       state.editedFiles[ev.key] = {
         display: ev.display,
         op: ev.op || "edit",
         at: ev.at || new Date().toISOString(),
+        turnSeq: state.toolSeq,
       };
+      evictOldestEntry(state.editedFiles, MAX_EDITED_FILES);
       break;
     }
     case "workspace_mutated": {
@@ -362,7 +454,7 @@ function applyEvent(state, ev) {
     case "file_evict": {
       state.mutationGen = (state.mutationGen || 0) + 1;
       state.residentQueries = {};
-      delete state.residentFiles[ev.key];
+      removeResidentFile(state, ev.key);
       delete state.recentRefusals[ev.key];
       break;
     }
@@ -406,6 +498,10 @@ function applyEvent(state, ev) {
         if (ttlMiss) state.ttlExpiries += 1;
         state.lastTurnAtMs = nowMs;
       }
+      if (typeof ev.observedCost === "number" && Number.isFinite(ev.observedCost)) {
+        state.stats.observedCost = (Number(state.stats.observedCost) || 0) + ev.observedCost;
+        state.stats.observedCostTurns = (state.stats.observedCostTurns || 0) + 1;
+      }
       if (ev.model && typeof ev.model === "string" && ev.model !== "<synthetic>") {
         state.lastModel = ev.model;
       }
@@ -421,7 +517,8 @@ function applyEvent(state, ev) {
 export function loadSessionState(harness, sessionId, cwd) {
   ensureDirs();
   const paths = sessionPaths(harness, sessionId);
-  const state = readJsonSafe(paths.snap, emptySnapshot(harness, sessionId, cwd));
+  const parsed = readJsonSafe(paths.snap, emptySnapshot(harness, sessionId, cwd));
+  const state = normalizeSnapshot(parsed, harness, sessionId, cwd);
   if (cwd && !state.cwd) state.cwd = cwd;
   let eventCount = 0;
   if (fs.existsSync(paths.events)) {
@@ -438,7 +535,7 @@ export function loadSessionState(harness, sessionId, cwd) {
     try {
       atomicWriteJson(paths.snap, state);
       fs.writeFileSync(paths.events, "", "utf8");
-      pruneDirectoryBounded(SESSIONS_DIR, MAX_SESSIONS_KEPT * 3);
+      pruneSessionGroups();
     } catch {}
   }
   return state;
@@ -451,6 +548,7 @@ function appendSessionEvent(harness, sessionId, cwd, event) {
     try { atomicWriteJson(paths.snap, emptySnapshot(harness, sessionId, cwd)); } catch {}
   }
   fs.appendFileSync(paths.events, `${JSON.stringify(event)}\n`, "utf8");
+  pruneSessionGroups();
 }
 
 function estimateSliceTokens(statSize, range, isImage) {
@@ -614,7 +712,7 @@ function insertAfterSubcommand(commandLine, needle, insertion) {
 
 /**
  * Inspect shell command, resolving leading `cd <dir> &&` / `Set-Location <dir>;` prefixes
- * (3,382 calls in trace audit!) so compound reads & git/grep commands get full CAS + bounding.
+ * so compound reads & git/grep commands get full CAS + bounding.
  */
 function inspectShellCommand(commandLine, cwd) {
   const cmds = splitShellCommands(commandLine);
@@ -698,7 +796,7 @@ function inspectShellCommand(commandLine, cwd) {
   return { kind: "ok", effectiveCwd, mutatedPaths, workspaceMutated };
 }
 
-/** Downscale unscaled `mcp__claude-in-chrome__computer` & `browser_batch` full screenshots (`52.6 MB` in trace audit!). */
+/** Downscale unscaled `mcp__claude-in-chrome__computer` & `browser_batch` full screenshots. */
 function optimizeChromeInput(toolName, toolInput) {
   if (!toolInput || typeof toolInput !== "object") return null;
   if (toolName === "mcp__claude-in-chrome__computer") {
@@ -1049,6 +1147,10 @@ export function recordUserPrompt(harness, sessionId, cwd, promptText) {
   });
 }
 
+export function markCompactionComplete(harness, sessionId, cwd, epochId) {
+  appendSessionEvent(harness, sessionId, cwd, { type: "compacted_epoch", epochId });
+}
+
 export function resetEpoch(harness, sessionId, cwd) {
   appendSessionEvent(harness, sessionId, cwd, { type: "reset_epoch" });
   bumpGlobalMetrics({ workingSetsRestored: 1 });
@@ -1059,12 +1161,17 @@ export function recordTurnUsage(req) {
   const nowMs = Date.now();
   const prevIdleMs = prevState.lastTurnAtMs > 0 ? nowMs - prevState.lastTurnAtMs : 0;
 
+  if (typeof req.observedCost === "number" && Number.isFinite(req.observedCost)) {
+    bumpGlobalMetrics({ observedCost: req.observedCost, observedCostTurns: 1 });
+  }
+
   appendSessionEvent(req.harness, req.sessionId, req.cwd, {
     type: "usage",
     inputTokens: Number(req.inputTokens) || 0,
     cacheWriteTokens: Number(req.cacheWriteTokens) || 0,
     cacheReadTokens: Number(req.cacheReadTokens) || 0,
     outputTokens: Number(req.outputTokens) || 0,
+    observedCost: typeof req.observedCost === "number" && Number.isFinite(req.observedCost) ? req.observedCost : null,
     model: req.model || "",
     atMs: nowMs,
   });
@@ -1094,13 +1201,7 @@ export function recordTurnUsage(req) {
   if ((skiRentalOptimal || coldTtlOptimal || hardCeiling) && state.lastCompactedEpoch !== state.epochId) {
     shouldAutoCompact = true;
     saveWorkingSetMarkdown(req.harness, req.sessionId, req.cwd);
-    if (req.autoCompactCapable) {
-      appendSessionEvent(req.harness, req.sessionId, req.cwd, {
-        type: "compacted_epoch",
-        epochId: state.epochId,
-      });
-      bumpGlobalMetrics({ autoCompactionsTriggered: 1 });
-    }
+    if (req.autoCompactCapable) bumpGlobalMetrics({ autoCompactionsTriggered: 1 });
   }
 
   return {
@@ -1307,7 +1408,7 @@ export function projectOutputText(rawText, meta = {}) {
 export function printReport() {
   ensureDirs();
   const globalStats = readJsonSafe(GLOBAL_METRICS_FILE, {});
-  console.log("=== kv-cache-guard v1.1 — Global Plugin Metrics ===");
+  console.log("=== kv-cache-guard v1.1.1 — Global Plugin Metrics ===");
   console.log(JSON.stringify(globalStats, null, 2));
   const snaps = fs.readdirSync(SESSIONS_DIR)
     .filter((n) => n.endsWith(".snap.json"))
@@ -1326,7 +1427,7 @@ export function printReport() {
       const sid = idx > 0 ? stem.slice(idx + 1) : stem;
       const st = loadSessionState(harness, sid, "");
       console.log(
-        `  [${harness}] ${sid.slice(0, 24)} | epoch=${st.epochId}, ctx=${Math.round(st.contextTokens / 1000)}k (live=${Math.round(st.liveWorkingSetTokens / 1000)}k, dead=${Math.round(st.deadPrefixTokens / 1000)}k) | casHits=${(st.stats.duplicateReadsShortCircuited || 0) + (st.stats.duplicateSearchesShortCircuited || 0)}, rewritten=${st.stats.inputsRewritten || 0}, visionScaled=${st.stats.visionDownscaled || 0}, saved=~${Math.round((st.stats.tokensSavedEst || 0) / 1000)}k`
+        `  [${harness}] ${sid.slice(0, 24)} | epoch=${st.epochId}, ctx=${Math.round(st.contextTokens / 1000)}k (live=${Math.round(st.liveWorkingSetTokens / 1000)}k, dead=${Math.round(st.deadPrefixTokens / 1000)}k) | casHits=${(st.stats.duplicateReadsShortCircuited || 0) + (st.stats.duplicateSearchesShortCircuited || 0)}, rewritten=${st.stats.inputsRewritten || 0}, visionScaled=${st.stats.visionDownscaled || 0}, estimated tokens saved=${Math.round((st.stats.tokensSavedEst || 0) / 1000)}k, observed cost=${typeof st.stats.observedCost === "number" ? st.stats.observedCost.toFixed(4) : "unavailable"}`
       );
     }
   }

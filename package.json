@@ -1,6 +1,6 @@
 {
   "name": "kv-cache-guard",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Mechanical KV-cache and context optimizer plugin for Claude Code, Antigravity, and Pi",
   "type": "module",
   "license": "MIT",
@@ -20,6 +20,18 @@
   "bin": {
     "kv-cache-guard": "./adapters/cli.mjs"
   },
+  "files": [
+    "README.md",
+    "LICENSE",
+    "package.json",
+    "install.mjs",
+    "src",
+    "adapters",
+    "hooks",
+    "hooks.json",
+    "plugin.json",
+    ".claude-plugin"
+  ],
   "pi": {
     "extensions": [
       "./adapters/pi.ts"
@@ -28,7 +40,10 @@
   "scripts": {
     "install-harnesses": "node ./install.mjs",
     "report": "node ./adapters/cli.mjs report",
-    "check": "node --check ./src/engine.mjs && node --check ./adapters/cli.mjs && node --check ./install.mjs"
+    "check": "node --check ./src/engine.mjs && node --check ./adapters/cli.mjs && node --check ./install.mjs && node ./scripts/check-structure.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2"
   },
   "engines": {
     "node": ">=22.0.0"

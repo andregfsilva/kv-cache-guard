@@ -62,7 +62,7 @@ if (fs.existsSync(claudeDir)) {
     {
       scope: "user",
       installPath: PLUGIN_ROOT,
-      version: "1.1.0",
+      version: "1.1.1",
       installedAt: nowIso,
       lastUpdated: nowIso,
     },
