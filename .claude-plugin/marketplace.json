@@ -1,0 +1,15 @@
+{
+  "name": "local",
+  "description": "Local multi-harness plugins",
+  "owner": {
+    "name": "Andre"
+  },
+  "plugins": [
+    {
+      "name": "kv-cache-guard",
+      "description": "Shared mechanical KV-cache and context optimizer plugin for Claude Code, Antigravity, and Pi",
+      "version": "1.0.0",
+      "source": "./"
+    }
+  ]
+}
