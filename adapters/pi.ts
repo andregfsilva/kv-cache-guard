@@ -70,6 +70,7 @@ export default function (pi: ExtensionAPI) {
         startLine,
         endLine,
         command,
+        rawInput: input,
       });
 
       if (!decision.allow) {

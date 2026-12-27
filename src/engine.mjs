@@ -1,21 +1,26 @@
-// Shared Mechanical KV-Cache & Context Engine for Claude Code, Antigravity (AGY), and Pi.
+// Shared Mechanical KV-Cache & Context Engine (v1.1) for Claude Code, Antigravity (AGY), and Pi.
 //
 // Correct-by-Design Properties:
 // 1. Purely Mechanical Harness Control: Zero prose rules, zero subagent lectures, zero user
-//    slash-command reminders. Every optimization happens automatically at the harness protocol
-//    boundary (argument rewriting, unchanged-file CAS short-circuit, pre-prefix output projection,
-//    automatic cache-warmer gating, and automatic working-set restoration across compaction).
+//    slash-command reminders. Every optimization executes automatically at the harness protocol
+//    boundary (argument rewriting, unchanged-file/image/grep/url CAS short-circuit, pre-prefix
+//    output projection, browser/image resolution bounding, cache-warmer gating, and automatic
+//    working-set restoration across compaction).
 // 2. Prefix-Immutable CAS Residency: Tracks (canonicalPath, mtimeMs, size, coveredLineIntervals)
-//    per session epoch across relative, absolute, ~, and /c/... paths (text and images alike).
-//    Unchanged slices already in the active KV prefix short-circuit with a 1-line machine receipt.
-// 3. Deadlock-Free Liveness: Any file edit/write, shell mutation, or tool error immediately evicts
-//    that path from CAS (moving its old token weight from live working-set B to dead weight D).
-//    An explicit consecutive retry within 2 tool calls overrides once automatically.
-// 4. Online Ski-Rental + 5m-TTL Economics: Measures live working-set B vs dead prefix D = max(0, C-B)
-//    and cumulative dead tax W_cum += 0.10*D (1.25*D on >5m TTL cold miss) against C_reset(B).
-//    Drives programmatic harness compaction (Pi ctx.compact + CacheWarmer stop) and automatic
-//    post-compaction Working-Set Ledger restoration (Claude SessionStart[compact] + Pi before_compact).
-// 5. Single Owner, Crash-Safe, Bounded, Zero Regex: Append-only event log compacted atomically via
+//    per session epoch across relative, absolute, ~, MSYS /c/..., and compound `cd <dir> && ...`
+//    shell reads (`cat`, `Get-Content`, `head -n`, `sed -n 'a,bp'`), plus workspace-mutation-keyed
+//    `Grep` queries and `WebFetch` URLs.
+// 3. Vision & Browser Payload Bounding (97.3% of raw trace bytes): Automatically bounds omitted
+//    AGY image reads to `MediaResolution: "medium"`, bounds unscaled `claude-in-chrome` screenshots
+//    (`computer` and `browser_batch`) to `scale: 0.5`, and counts ephemeral browser poll frames as
+//    dead weight D_t in the ski-rental ledger.
+// 4. Deadlock-Free Liveness: Any file edit/write, shell mutation, or tool error immediately evicts
+//    affected CAS entries and increments `mutationGen`. An explicit consecutive retry within 2 tool
+//    calls overrides any CAS short-circuit once automatically.
+// 5. Online Ski-Rental + 5m-TTL Economics: Separates context C_t into live working-set B_t and
+//    dead prefix weight D_t, driving programmatic compaction (Pi ctx.compact + CacheWarmer stop)
+//    and lossless post-compaction Working-Set restoration (Claude SessionStart[compact] + Pi).
+// 6. Single Owner, Crash-Safe, Bounded, Zero Regex: Append-only event log compacted atomically via
 //    temp+rename under ~/.cache/kv-cache-guard, capped to 64 sessions and 48 spill files.
 
 import crypto from "node:crypto";
@@ -30,18 +35,19 @@ const SESSIONS_DIR = path.join(CACHE_ROOT, "sessions");
 const SPILL_DIR = path.join(CACHE_ROOT, "spill");
 const GLOBAL_METRICS_FILE = path.join(CACHE_ROOT, "metrics.json");
 
-const IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".ico", ".tiff"]);
+export const IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".ico", ".tiff", ".heic", ".heif"]);
 const HEAVY_LOG_EXTS = new Set([".jsonl", ".log", ".ndjson", ".csv", ".tsv", ".sql", ".dump"]);
 const HEAVY_LOCK_NAMES = new Set(["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "cargo.lock"]);
 
 const HEAVY_RAW_READ_BYTES = 120 * 1024;
 const AUTO_BOUND_LINES = 200;
-const PROJECT_MAX_CHARS = 24 * 1024;
-const PROJECT_HEAD_CHARS = 13 * 1024;
-const PROJECT_TAIL_CHARS = 8 * 1024;
+const PROJECT_MAX_CHARS = 20 * 1024;
+const PROJECT_HEAD_CHARS = 11 * 1024;
+const PROJECT_TAIL_CHARS = 7 * 1024;
 const CACHE_TTL_MS = 5 * 60 * 1000;
+const WEBFETCH_TTL_MS = 15 * 60 * 1000;
 const BASE_SYS_TOKENS = 18_000;
-const HARD_EPOCH_CEILING = 155_000;
+const HARD_EPOCH_CEILING = 98_000;
 const MAX_SESSIONS_KEPT = 64;
 const MAX_SPILL_FILES = 48;
 const COMPACT_EVENT_THRESHOLD = 240;
@@ -87,7 +93,9 @@ function bumpGlobalMetrics(delta) {
   const current = readJsonSafe(GLOBAL_METRICS_FILE, {
     updatedAt: "",
     duplicateReadsShortCircuited: 0,
+    duplicateSearchesShortCircuited: 0,
     unboundedInputsAutoRewritten: 0,
+    visionPayloadsDownscaled: 0,
     outputsProjected: 0,
     projectedCharsSaved: 0,
     estimatedTokensSaved: 0,
@@ -161,23 +169,29 @@ function emptySnapshot(harness, sessionId, cwd) {
     cwd: cwd || "",
     epochId: 1,
     toolSeq: 0,
+    mutationGen: 0,
     createdAtMs: Date.now(),
     lastTurnAtMs: 0,
     lastModel: "",
     contextTokens: 0,
     liveWorkingSetTokens: BASE_SYS_TOKENS,
     deadPrefixTokens: 0,
+    ephemeralVisionTokens: 0,
     cumulativeDeadTax: 0,
     ttlExpiries: 0,
     lastCompactedEpoch: 0,
     residentFiles: {},
+    residentQueries: {},
+    residentUrls: {},
     recentRefusals: {},
     editedFiles: {},
     userPrompts: [],
     recentErrors: [],
     stats: {
       duplicateReadsShortCircuited: 0,
+      duplicateSearchesShortCircuited: 0,
       inputsRewritten: 0,
+      visionDownscaled: 0,
       tokensSavedEst: 0,
       projectedOutputs: 0,
       projectedCharsSaved: 0,
@@ -221,8 +235,11 @@ function applyEvent(state, ev) {
     case "reset_epoch": {
       state.epochId = (state.epochId || 1) + 1;
       state.residentFiles = {};
+      state.residentQueries = {};
+      state.residentUrls = {};
       state.recentRefusals = {};
       state.deadPrefixTokens = 0;
+      state.ephemeralVisionTokens = 0;
       state.cumulativeDeadTax = 0;
       state.liveWorkingSetTokens = BASE_SYS_TOKENS;
       break;
@@ -258,10 +275,47 @@ function applyEvent(state, ev) {
         estTokens: (sameVersion ? prev.estTokens : 0) + addedTokens,
         turnSeq: state.toolSeq,
       };
-      state.liveWorkingSetTokens += addedTokens;
+      // Images read for inspection decay into ephemeral dead weight after turn admission
+      if (ev.isImage) {
+        state.ephemeralVisionTokens = (state.ephemeralVisionTokens || 0) + addedTokens;
+      } else {
+        state.liveWorkingSetTokens += addedTokens;
+      }
       delete state.recentRefusals[ev.key];
       if (ev.rewritten) {
         state.stats.inputsRewritten = (state.stats.inputsRewritten || 0) + 1;
+        state.stats.tokensSavedEst += ev.savedTokens || 0;
+      }
+      if (ev.visionDownscaled) {
+        state.stats.visionDownscaled = (state.stats.visionDownscaled || 0) + 1;
+        state.stats.tokensSavedEst += ev.visionSavedTokens || 0;
+      }
+      break;
+    }
+    case "query_admit": {
+      state.toolSeq = (state.toolSeq || 0) + 1;
+      state.residentQueries = state.residentQueries || {};
+      state.residentQueries[ev.qKey] = { gen: state.mutationGen || 0, turnSeq: state.toolSeq };
+      // Bound query table size
+      const keys = Object.keys(state.residentQueries);
+      if (keys.length > 80) delete state.residentQueries[keys[0]];
+      delete state.recentRefusals[ev.qKey];
+      break;
+    }
+    case "url_admit": {
+      state.toolSeq = (state.toolSeq || 0) + 1;
+      state.residentUrls = state.residentUrls || {};
+      state.residentUrls[ev.uKey] = { atMs: ev.atMs || Date.now(), turnSeq: state.toolSeq };
+      const keys = Object.keys(state.residentUrls);
+      if (keys.length > 50) delete state.residentUrls[keys[0]];
+      delete state.recentRefusals[ev.uKey];
+      break;
+    }
+    case "ephemeral_vision": {
+      state.toolSeq = (state.toolSeq || 0) + 1;
+      state.ephemeralVisionTokens = (state.ephemeralVisionTokens || 0) + (ev.deadTokens || 1600);
+      if (ev.downscaledCount > 0) {
+        state.stats.visionDownscaled = (state.stats.visionDownscaled || 0) + ev.downscaledCount;
         state.stats.tokensSavedEst += ev.savedTokens || 0;
       }
       break;
@@ -274,12 +328,18 @@ function applyEvent(state, ev) {
     case "read_short_circuited": {
       state.toolSeq = (state.toolSeq || 0) + 1;
       state.recentRefusals[ev.key] = { seq: state.toolSeq, rangeKey: ev.rangeKey };
-      state.stats.duplicateReadsShortCircuited = (state.stats.duplicateReadsShortCircuited || 0) + 1;
+      if (ev.isSearch) {
+        state.stats.duplicateSearchesShortCircuited = (state.stats.duplicateSearchesShortCircuited || 0) + 1;
+      } else {
+        state.stats.duplicateReadsShortCircuited = (state.stats.duplicateReadsShortCircuited || 0) + 1;
+      }
       state.stats.tokensSavedEst += ev.savedTokens || 0;
       break;
     }
     case "file_mutated": {
       state.toolSeq = (state.toolSeq || 0) + 1;
+      state.mutationGen = (state.mutationGen || 0) + 1;
+      state.residentQueries = {};
       const prev = state.residentFiles[ev.key];
       if (prev) {
         state.deadPrefixTokens += prev.estTokens || 0;
@@ -294,7 +354,14 @@ function applyEvent(state, ev) {
       };
       break;
     }
+    case "workspace_mutated": {
+      state.mutationGen = (state.mutationGen || 0) + 1;
+      state.residentQueries = {};
+      break;
+    }
     case "file_evict": {
+      state.mutationGen = (state.mutationGen || 0) + 1;
+      state.residentQueries = {};
       delete state.residentFiles[ev.key];
       delete state.recentRefusals[ev.key];
       break;
@@ -317,12 +384,15 @@ function applyEvent(state, ev) {
       const nowMs = ev.atMs || Date.now();
       const totalCtx = (ev.inputTokens || 0) + (ev.cacheWriteTokens || 0) + (ev.cacheReadTokens || 0);
       if (totalCtx > 0) {
-        if (state.contextTokens > 80_000 && totalCtx < state.contextTokens * 0.55) {
+        if (state.contextTokens > 65_000 && totalCtx < state.contextTokens * 0.55) {
           state.epochId += 1;
           state.residentFiles = {};
+          state.residentQueries = {};
+          state.residentUrls = {};
           state.recentRefusals = {};
+          state.ephemeralVisionTokens = 0;
           state.cumulativeDeadTax = 0;
-          state.liveWorkingSetTokens = Math.min(totalCtx, Math.max(BASE_SYS_TOKENS, 24_000));
+          state.liveWorkingSetTokens = Math.min(totalCtx, Math.max(BASE_SYS_TOKENS, 22_000));
         }
         const ttlMiss =
           state.contextTokens > 35_000 &&
@@ -384,7 +454,7 @@ function appendSessionEvent(harness, sessionId, cwd, event) {
 }
 
 function estimateSliceTokens(statSize, range, isImage) {
-  if (isImage) return Math.min(4200, Math.max(1200, Math.round(statSize / 180)));
+  if (isImage) return Math.min(2600, Math.max(900, Math.round(statSize / 220)));
   const fullTokens = Math.max(30, Math.round(statSize / 4));
   const [s, e] = range;
   if (s <= 1 && e >= 1_000_000) return fullTokens;
@@ -437,38 +507,6 @@ export function splitShellCommands(commandLine) {
   return commands;
 }
 
-/** Rewrite bare `git log` commands in-place to `git log -n 25` instead of failing with an error turn. */
-function rewriteUnboundedGitLog(commandLine) {
-  const cmds = splitShellCommands(commandLine);
-  if (cmds.length !== 1 || cmds[0].hasPipeOrRedirect) return null;
-  const w = cmds[0].words;
-  const bin = (w[0] || "").split("\\").join("/").split("/").at(-1).toLowerCase();
-  if (bin !== "git" && bin !== "git.exe") return null;
-  const logIdx = w.indexOf("log");
-  if (logIdx <= 0) return null;
-  const after = w.slice(logIdx + 1);
-  const bounded = after.some((arg) => {
-    if (arg === "-n" || arg.startsWith("-n") || arg.startsWith("--max-count") || arg.startsWith("--since")) return true;
-    if (arg.includes("..")) return true;
-    if (arg.length >= 2 && arg[0] === "-" && arg[1] >= "1" && arg[1] <= "9") return true;
-    return false;
-  });
-  if (bounded) return null;
-  // Insert `-n 25` right after `log`
-  const tokenTarget = " git log";
-  const trimmed = String(commandLine).trim();
-  if (trimmed === "git log") return "git log -n 25";
-  if (trimmed.startsWith("git log ")) return `git log -n 25 ${trimmed.slice("git log ".length)}`;
-  const pos = trimmed.indexOf(tokenTarget);
-  if (pos >= 0) {
-    const endPos = pos + tokenTarget.length;
-    if (endPos === trimmed.length || trimmed[endPos] === " ") {
-      return `${trimmed.slice(0, endPos)} -n 25${trimmed.slice(endPos)}`;
-    }
-  }
-  return null;
-}
-
 function parsePositiveInt(str) {
   if (!str) return 0;
   let val = 0;
@@ -480,7 +518,6 @@ function parsePositiveInt(str) {
   return val;
 }
 
-/** Parse `sed -n '10,80p' file` or `sed -n '45p' file` without regular expressions. */
 function parseSedRead(words) {
   if (words.length < 3) return null;
   let quiet = false;
@@ -506,7 +543,6 @@ function parseSedRead(words) {
   return { rawPath: rest[1], startLine, endLine };
 }
 
-/** Parse `head -n 50 file` or `head -50 file` without regular expressions. */
 function parseHeadRead(words) {
   let count = 10;
   const files = [];
@@ -531,81 +567,224 @@ function parseHeadRead(words) {
   return files.length === 1 ? { rawPath: files[0], startLine: 1, endLine: count } : null;
 }
 
-/** Auto-exclude .git, node_modules, dist, and lockfiles from bare recursive `grep -r`. */
-function rewriteUnboundedGrep(commandLine) {
-  const cmds = splitShellCommands(commandLine);
-  if (cmds.length !== 1) return null;
-  const w = cmds[0].words;
+function isUnboundedGitLogWords(w) {
   const bin = (w[0] || "").split("\\").join("/").split("/").at(-1).toLowerCase();
-  if (bin !== "grep" && bin !== "grep.exe") return null;
+  if (bin !== "git" && bin !== "git.exe") return false;
+  const logIdx = w.indexOf("log");
+  if (logIdx <= 0) return false;
+  const after = w.slice(logIdx + 1);
+  return !after.some((arg) => {
+    if (arg === "-n" || arg.startsWith("-n") || arg.startsWith("--max-count") || arg.startsWith("--since")) return true;
+    if (arg.includes("..")) return true;
+    if (arg.length >= 2 && arg[0] === "-" && arg[1] >= "1" && arg[1] <= "9") return true;
+    return false;
+  });
+}
+
+function isUnboundedRecursiveGrepWords(w) {
+  const bin = (w[0] || "").split("\\").join("/").split("/").at(-1).toLowerCase();
+  if (bin !== "grep" && bin !== "grep.exe") return false;
   let isRecursive = false;
   for (const arg of w.slice(1)) {
-    if (arg.startsWith("--exclude")) return null;
+    if (arg.startsWith("--exclude")) return false;
     if (arg === "--recursive" || arg === "-r" || arg === "-R") isRecursive = true;
     else if (arg.startsWith("-") && !arg.startsWith("--") && (arg.includes("r") || arg.includes("R"))) {
       isRecursive = true;
     }
   }
-  if (!isRecursive) return null;
-  const trimmed = String(commandLine).trim();
-  if (!trimmed.startsWith("grep ")) return null;
-  const excludes = "--exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist --exclude=package-lock.json";
-  return `grep ${excludes} ${trimmed.slice("grep ".length)}`;
+  return isRecursive;
 }
 
+function insertAfterSubcommand(commandLine, needle, insertion) {
+  const trimmed = String(commandLine);
+  let searchFrom = 0;
+  while (searchFrom < trimmed.length) {
+    const idx = trimmed.indexOf(needle, searchFrom);
+    if (idx < 0) return null;
+    const beforeOk = idx === 0 || " \t;&\n".includes(trimmed[idx - 1]);
+    const endIdx = idx + needle.length;
+    const afterOk = endIdx === trimmed.length || trimmed[endIdx] === " ";
+    if (beforeOk && afterOk) {
+      return `${trimmed.slice(0, endIdx)} ${insertion}${trimmed.slice(endIdx)}`;
+    }
+    searchFrom = idx + 1;
+  }
+  return null;
+}
+
+/**
+ * Inspect shell command, resolving leading `cd <dir> &&` / `Set-Location <dir>;` prefixes
+ * (3,382 calls in trace audit!) so compound reads & git/grep commands get full CAS + bounding.
+ */
 function inspectShellCommand(commandLine, cwd) {
   const cmds = splitShellCommands(commandLine);
-  if (cmds.length === 1 && !cmds[0].hasPipeOrRedirect) {
-    const w = cmds[0].words;
+  if (cmds.length === 0) return { kind: "ok", effectiveCwd: cwd, mutatedPaths: [] };
+
+  let effectiveCwd = cwd || process.cwd();
+  let idx = 0;
+  const cdBins = new Set(["cd", "set-location", "sl", "push-location", "pushd"]);
+  while (idx < cmds.length - 1 && !cmds[idx].hasPipeOrRedirect) {
+    const w = cmds[idx].words;
+    const bin = (w[0] || "").toLowerCase();
+    if (!cdBins.has(bin)) break;
+    const target = w.slice(1).find((arg) => !arg.startsWith("-"));
+    if (target) {
+      const can = canonicalizePath(target, effectiveCwd);
+      if (can) effectiveCwd = can.resolved;
+    }
+    idx += 1;
+  }
+
+  const remaining = cmds.slice(idx);
+
+  // 1. Single effective read (`cat`, `Get-Content`, `sed -n 'a,bp'`, `head -n N`) after any leading `cd`
+  if (remaining.length === 1 && !remaining[0].hasPipeOrRedirect) {
+    const w = remaining[0].words;
     const bin = (w[0] || "").split("\\").join("/").split("/").at(-1).toLowerCase();
     if (["cat", "type", "get-content", "gc"].includes(bin)) {
       const nonFlags = w.slice(1).filter((arg) => !arg.startsWith("-"));
       if (nonFlags.length === 1) {
-        return { kind: "single_file_read", rawPath: nonFlags[0], startLine: 1, endLine: 1_000_000_000 };
+        return { kind: "single_file_read", effectiveCwd, rawPath: nonFlags[0], startLine: 1, endLine: 1_000_000_000 };
       }
     }
     if (bin === "sed" || bin === "sed.exe") {
       const parsed = parseSedRead(w);
-      if (parsed) return { kind: "single_file_read", ...parsed };
+      if (parsed) return { kind: "single_file_read", effectiveCwd, ...parsed };
     }
     if (bin === "head" || bin === "head.exe") {
       const parsed = parseHeadRead(w);
-      if (parsed) return { kind: "single_file_read", ...parsed };
+      if (parsed) return { kind: "single_file_read", effectiveCwd, ...parsed };
+    }
+    if (isUnboundedGitLogWords(w)) {
+      const rewritten = insertAfterSubcommand(commandLine, "git log", "-n 25");
+      if (rewritten) return { kind: "rewrite_command", command: rewritten, savedTokens: 10_000 };
+    }
+    if (isUnboundedRecursiveGrepWords(w)) {
+      const excludes = "--exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist --exclude=package-lock.json";
+      const rewritten = insertAfterSubcommand(commandLine, "grep", excludes);
+      if (rewritten) return { kind: "rewrite_command", command: rewritten, savedTokens: 15_000 };
     }
   }
-  const rewrittenGitLog = rewriteUnboundedGitLog(commandLine);
-  if (rewrittenGitLog) {
-    return { kind: "rewrite_command", command: rewrittenGitLog, savedTokens: 10_000 };
-  }
-  const rewrittenGrep = rewriteUnboundedGrep(commandLine);
-  if (rewrittenGrep) {
-    return { kind: "rewrite_command", command: rewrittenGrep, savedTokens: 15_000 };
-  }
+
+  // 2. Track shell mutations to evict stale CAS entries and bump workspace mutationGen
+  let curCwd = cwd || process.cwd();
   const mutatedPaths = [];
+  let workspaceMutated = false;
   for (const c of cmds) {
     const w = c.words;
     const bin = (w[0] || "").split("\\").join("/").split("/").at(-1).toLowerCase();
-    if (["sed", "tee", "mv", "cp", "rm", "del", "move-item", "copy-item", "set-content", "add-content"].includes(bin)) {
+    if (cdBins.has(bin)) {
+      const target = w.slice(1).find((arg) => !arg.startsWith("-"));
+      if (target) {
+        const can = canonicalizePath(target, curCwd);
+        if (can) curCwd = can.resolved;
+      }
+      continue;
+    }
+    if (c.hasPipeOrRedirect && String(commandLine).includes(">")) workspaceMutated = true;
+    if (["sed", "tee", "mv", "cp", "rm", "del", "move-item", "copy-item", "set-content", "add-content", "npm", "pnpm", "yarn"].includes(bin)) {
+      workspaceMutated = true;
       for (const arg of w.slice(1)) {
         if (!arg.startsWith("-")) {
-          const can = canonicalizePath(arg, cwd);
+          const can = canonicalizePath(arg, curCwd);
           if (can) mutatedPaths.push(can.key);
         }
       }
     }
+    if ((bin === "git" || bin === "git.exe") && ["checkout", "restore", "pull", "merge", "rebase", "cherry-pick", "apply"].includes(w[1] || "")) {
+      workspaceMutated = true;
+    }
   }
-  return { kind: "ok", mutatedPaths };
+  return { kind: "ok", effectiveCwd, mutatedPaths, workspaceMutated };
 }
 
-/**
- * Purely mechanical PreTool evaluation:
- * - Returns `{ allow: true }` or `{ allow: true, rewrite: { startLine?, endLine?, command? } }`
- * - Or `{ allow: false, reason: "[KV-CAS] ..." }` when exact unchanged bytes are already in context.
- */
+/** Downscale unscaled `mcp__claude-in-chrome__computer` & `browser_batch` full screenshots (`52.6 MB` in trace audit!). */
+function optimizeChromeInput(toolName, toolInput) {
+  if (!toolInput || typeof toolInput !== "object") return null;
+  if (toolName === "mcp__claude-in-chrome__computer") {
+    if (toolInput.action === "screenshot" && !toolInput.region && (!toolInput.scale || Number(toolInput.scale) > 0.6)) {
+      return {
+        updatedInput: { ...toolInput, scale: 0.5 },
+        downscaledCount: 1,
+        deadTokens: 1200,
+        savedTokens: 1400,
+      };
+    }
+    if (toolInput.action === "screenshot") {
+      return { updatedInput: null, downscaledCount: 0, deadTokens: 1200, savedTokens: 0 };
+    }
+    return null;
+  }
+  if (toolName === "mcp__claude-in-chrome__browser_batch") {
+    const rawActions = toolInput.actions;
+    const wasString = typeof rawActions === "string";
+    let list = Array.isArray(rawActions) ? rawActions : null;
+    if (wasString) {
+      try {
+        const parsed = JSON.parse(rawActions);
+        if (Array.isArray(parsed)) list = parsed;
+      } catch {}
+    }
+    if (!list) return null;
+    let downscaledCount = 0;
+    let screenshotCount = 0;
+    const nextList = list.map((step) => {
+      if (step?.name === "computer" && step?.input?.action === "screenshot") {
+        screenshotCount += 1;
+        if (!step.input.region && (!step.input.scale || Number(step.input.scale) > 0.6)) {
+          downscaledCount += 1;
+          return { ...step, input: { ...step.input, scale: 0.5 } };
+        }
+      }
+      return step;
+    });
+    if (downscaledCount > 0) {
+      return {
+        updatedInput: {
+          ...toolInput,
+          actions: wasString ? JSON.stringify(nextList) : nextList,
+        },
+        downscaledCount,
+        deadTokens: Math.max(800, screenshotCount * 1100),
+        savedTokens: downscaledCount * 1400,
+      };
+    }
+    if (screenshotCount > 0) {
+      return { updatedInput: null, downscaledCount: 0, deadTokens: screenshotCount * 1100, savedTokens: 0 };
+    }
+  }
+  return null;
+}
+
 export function evaluatePreTool(req) {
   const state = loadSessionState(req.harness, req.sessionId, req.cwd);
-  const toolLower = String(req.toolName || "").toLowerCase();
+  const toolName = String(req.toolName || "");
+  const toolLower = toolName.toLowerCase();
 
+  // 1. Chrome MCP vision payload optimizer & ephemeral dead-weight accounting
+  if (toolName.startsWith("mcp__claude-in-chrome__")) {
+    const chromeOpt = optimizeChromeInput(toolName, req.rawInput);
+    if (chromeOpt) {
+      appendSessionEvent(req.harness, req.sessionId, req.cwd, {
+        type: "ephemeral_vision",
+        deadTokens: chromeOpt.deadTokens,
+        downscaledCount: chromeOpt.downscaledCount,
+        savedTokens: chromeOpt.savedTokens,
+      });
+      if (chromeOpt.downscaledCount > 0) {
+        bumpGlobalMetrics({
+          visionPayloadsDownscaled: chromeOpt.downscaledCount,
+          estimatedTokensSaved: chromeOpt.savedTokens,
+        });
+      }
+      if (chromeOpt.updatedInput) {
+        return { allow: true, rewrite: { fullInput: chromeOpt.updatedInput } };
+      }
+    }
+    return { allow: true };
+  }
+
+  // 2. Write/edit tools pass straight through and invalidate CAS on PostTool
   if (
     toolLower === "edit" ||
     toolLower === "multiedit" ||
@@ -617,6 +796,69 @@ export function evaluatePreTool(req) {
     return { allow: true };
   }
 
+  // 3. Workspace-generation-keyed Grep / grep_search CAS deduplication
+  if (toolLower === "grep" || toolLower === "grep_search") {
+    const raw = req.rawInput || {};
+    const pattern = raw.pattern || raw.Query || raw.query || "";
+    if (pattern) {
+      const scope = raw.path || raw.SearchPath || "";
+      const glob = raw.glob || raw.Includes || "";
+      const mode = raw.output_mode || "";
+      const qKey = `q:${crypto.createHash("sha1").update(JSON.stringify([pattern, scope, glob, mode])).digest("hex").slice(0, 16)}`;
+      const prevQ = state.residentQueries?.[qKey];
+      if (prevQ && prevQ.gen === (state.mutationGen || 0)) {
+        const lastRef = state.recentRefusals[qKey];
+        if (!(lastRef && state.toolSeq - lastRef.seq <= 2)) {
+          appendSessionEvent(req.harness, req.sessionId, req.cwd, {
+            type: "read_short_circuited",
+            key: qKey,
+            rangeKey: "q",
+            isSearch: true,
+            savedTokens: 650,
+          });
+          bumpGlobalMetrics({ duplicateSearchesShortCircuited: 1, estimatedTokensSaved: 650 });
+          return {
+            allow: false,
+            reason: `[KV-CAS] identical grep query already ran at turn #${prevQ.turnSeq} with no file changes since; reuse matches in context.`,
+          };
+        }
+      }
+      appendSessionEvent(req.harness, req.sessionId, req.cwd, { type: "query_admit", qKey });
+    }
+    return { allow: true };
+  }
+
+  // 4. WebFetch URL+prompt CAS deduplication (15m window within current epoch)
+  if (toolLower === "webfetch" || toolLower === "read_url_content") {
+    const raw = req.rawInput || {};
+    const url = raw.url || raw.Url || "";
+    if (url) {
+      const uKey = `u:${crypto.createHash("sha1").update(JSON.stringify([url, raw.prompt || ""])).digest("hex").slice(0, 16)}`;
+      const prevU = state.residentUrls?.[uKey];
+      const nowMs = Date.now();
+      if (prevU && nowMs - prevU.atMs < WEBFETCH_TTL_MS) {
+        const lastRef = state.recentRefusals[uKey];
+        if (!(lastRef && state.toolSeq - lastRef.seq <= 2)) {
+          appendSessionEvent(req.harness, req.sessionId, req.cwd, {
+            type: "read_short_circuited",
+            key: uKey,
+            rangeKey: "u",
+            savedTokens: 2200,
+          });
+          bumpGlobalMetrics({ duplicateReadsShortCircuited: 1, estimatedTokensSaved: 2200 });
+          return {
+            allow: false,
+            reason: `[KV-CAS] ${url} already fetched at turn #${prevU.turnSeq}; reuse content in context.`,
+          };
+        }
+      }
+      appendSessionEvent(req.harness, req.sessionId, req.cwd, { type: "url_admit", uKey, atMs: nowMs });
+    }
+    return { allow: true };
+  }
+
+  // 5. Shell commands (including compound `cd <dir> && cat|sed|head|git log|grep -r`)
+  let effectiveCwd = req.cwd;
   let effectivePath = req.filePath;
   let startLine = req.startLine;
   let endLine = req.endLine;
@@ -635,6 +877,7 @@ export function evaluatePreTool(req) {
       return { allow: true, rewrite: { command: shellCheck.command } };
     }
     if (shellCheck.kind === "single_file_read") {
+      effectiveCwd = shellCheck.effectiveCwd;
       effectivePath = shellCheck.rawPath;
       startLine = shellCheck.startLine;
       endLine = shellCheck.endLine;
@@ -643,11 +886,14 @@ export function evaluatePreTool(req) {
         for (const key of shellCheck.mutatedPaths) {
           appendSessionEvent(req.harness, req.sessionId, req.cwd, { type: "file_evict", key });
         }
+      } else if (shellCheck.workspaceMutated) {
+        appendSessionEvent(req.harness, req.sessionId, req.cwd, { type: "workspace_mutated" });
       }
       return { allow: true };
     }
   }
 
+  // 6. File Read / read_file / view_file / read (text & images)
   const isReadTool =
     Boolean(effectivePath) &&
     (toolLower === "read" ||
@@ -656,7 +902,7 @@ export function evaluatePreTool(req) {
       Boolean(req.command));
   if (!isReadTool || !effectivePath) return { allow: true };
 
-  const can = canonicalizePath(effectivePath, req.cwd);
+  const can = canonicalizePath(effectivePath, effectiveCwd);
   if (!can) return { allow: true };
   const stat = fs.statSync(can.resolved, { throwIfNoEntry: false });
   if (!stat || !stat.isFile()) return { allow: true };
@@ -667,7 +913,6 @@ export function evaluatePreTool(req) {
   let reqStart = Math.max(1, Number(startLine) || 1);
   let reqEnd = Number(endLine) > 0 ? Math.max(reqStart, Number(endLine)) : 1_000_000_000;
 
-  // Automatic line-window bounding on huge raw logs / JSONL / lockfiles (no error turn, no lecture!)
   let rewrite = undefined;
   let savedByRewrite = 0;
   if (
@@ -683,6 +928,19 @@ export function evaluatePreTool(req) {
     bumpGlobalMetrics({
       unboundedInputsAutoRewritten: 1,
       estimatedTokensSaved: savedByRewrite,
+    });
+  }
+
+  // Antigravity automatic MediaResolution: "medium" when ImageOptions was omitted on an image read
+  let visionDownscaled = false;
+  let visionSavedTokens = 0;
+  if (isImage && req.harness === "agy" && !req.rawInput?.ImageOptions) {
+    rewrite = { ...(rewrite || {}), agyImageMedium: true };
+    visionDownscaled = true;
+    visionSavedTokens = 950;
+    bumpGlobalMetrics({
+      visionPayloadsDownscaled: 1,
+      estimatedTokensSaved: visionSavedTokens,
     });
   }
 
@@ -731,8 +989,11 @@ export function evaluatePreTool(req) {
     size: stat.size,
     range: reqRange,
     estTokens,
-    rewritten: Boolean(rewrite),
+    isImage,
+    rewritten: Boolean(rewrite && rewrite.startLine),
     savedTokens: savedByRewrite,
+    visionDownscaled,
+    visionSavedTokens,
   });
 
   return rewrite ? { allow: true, rewrite } : { allow: true };
@@ -793,11 +1054,6 @@ export function resetEpoch(harness, sessionId, cwd) {
   bumpGlobalMetrics({ workingSetsRestored: 1 });
 }
 
-/**
- * Online Ski-Rental + 5m-TTL Epoch Evaluation.
- * Used programmatically by harnesses that support automatic compaction (Pi `ctx.compact`),
- * and silently updates ledger metrics for Claude/AGY without ever nagging the prompt.
- */
 export function recordTurnUsage(req) {
   const prevState = loadSessionState(req.harness, req.sessionId, req.cwd);
   const nowMs = Date.now();
@@ -819,18 +1075,18 @@ export function recordTurnUsage(req) {
   }
 
   const B = Math.min(state.contextTokens, Math.max(BASE_SYS_TOKENS, state.liveWorkingSetTokens));
-  const D = state.deadPrefixTokens;
-  const resetCost = 1.25 * Math.min(B, 35_000) + 4_000;
+  const D = Math.max(state.deadPrefixTokens, state.ephemeralVisionTokens || 0);
+  const resetCost = 1.25 * Math.min(B, 32_000) + 3_500;
 
   const skiRentalOptimal =
-    state.contextTokens >= 110_000 &&
-    D >= 45_000 &&
+    state.contextTokens >= 82_000 &&
+    D >= 32_000 &&
     state.cumulativeDeadTax >= resetCost;
 
   const coldTtlOptimal =
     prevIdleMs > CACHE_TTL_MS &&
-    state.contextTokens >= 95_000 &&
-    D >= 42_000;
+    state.contextTokens >= 70_000 &&
+    D >= 28_000;
 
   const hardCeiling = state.contextTokens >= HARD_EPOCH_CEILING;
 
@@ -859,7 +1115,8 @@ export function recordTurnUsage(req) {
 
 export function evaluateCacheWarm(harness, sessionId, cwd) {
   const state = loadSessionState(harness, sessionId, cwd);
-  if (state.deadPrefixTokens > 55_000) return "stop";
+  const dead = Math.max(state.deadPrefixTokens, state.ephemeralVisionTokens || 0);
+  if (dead > 40_000) return "stop";
   return undefined;
 }
 
@@ -1050,7 +1307,7 @@ export function projectOutputText(rawText, meta = {}) {
 export function printReport() {
   ensureDirs();
   const globalStats = readJsonSafe(GLOBAL_METRICS_FILE, {});
-  console.log("=== kv-cache-guard — Global Plugin Metrics ===");
+  console.log("=== kv-cache-guard v1.1 — Global Plugin Metrics ===");
   console.log(JSON.stringify(globalStats, null, 2));
   const snaps = fs.readdirSync(SESSIONS_DIR)
     .filter((n) => n.endsWith(".snap.json"))
@@ -1069,7 +1326,7 @@ export function printReport() {
       const sid = idx > 0 ? stem.slice(idx + 1) : stem;
       const st = loadSessionState(harness, sid, "");
       console.log(
-        `  [${harness}] ${sid.slice(0, 24)} | epoch=${st.epochId}, ctx=${Math.round(st.contextTokens / 1000)}k (live=${Math.round(st.liveWorkingSetTokens / 1000)}k, dead=${Math.round(st.deadPrefixTokens / 1000)}k) | resident=${Object.keys(st.residentFiles).length}, edits=${Object.keys(st.editedFiles).length}, casHits=${st.stats.duplicateReadsShortCircuited}, rewritten=${st.stats.inputsRewritten}, saved=~${Math.round(st.stats.tokensSavedEst / 1000)}k`
+        `  [${harness}] ${sid.slice(0, 24)} | epoch=${st.epochId}, ctx=${Math.round(st.contextTokens / 1000)}k (live=${Math.round(st.liveWorkingSetTokens / 1000)}k, dead=${Math.round(st.deadPrefixTokens / 1000)}k) | casHits=${(st.stats.duplicateReadsShortCircuited || 0) + (st.stats.duplicateSearchesShortCircuited || 0)}, rewritten=${st.stats.inputsRewritten || 0}, visionScaled=${st.stats.visionDownscaled || 0}, saved=~${Math.round((st.stats.tokensSavedEst || 0) / 1000)}k`
       );
     }
   }

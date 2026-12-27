@@ -99,6 +99,7 @@ function handleClaudeHook(call) {
       startLine,
       endLine,
       command: input.command,
+      rawInput: input,
     });
 
     if (!decision.allow) {
@@ -112,7 +113,7 @@ function handleClaudeHook(call) {
     }
 
     if (decision.rewrite) {
-      const updatedInput = { ...input };
+      const updatedInput = decision.rewrite.fullInput ? decision.rewrite.fullInput : { ...input };
       if (decision.rewrite.command !== undefined) {
         updatedInput.command = decision.rewrite.command;
       }
@@ -213,6 +214,7 @@ function handleAgyHook(call) {
       startLine,
       endLine,
       command,
+      rawInput: args,
     });
 
     if (!decision.allow) {
@@ -227,6 +229,9 @@ function handleAgyHook(call) {
       if (decision.rewrite.startLine !== undefined && decision.rewrite.endLine !== undefined) {
         overwrite.StartLine = decision.rewrite.startLine;
         overwrite.EndLine = decision.rewrite.endLine;
+      }
+      if (decision.rewrite.agyImageMedium) {
+        overwrite.ImageOptions = { MediaResolution: "medium" };
       }
       return { decision: "allow", overwrite };
     }

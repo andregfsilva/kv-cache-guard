@@ -62,7 +62,7 @@ if (fs.existsSync(claudeDir)) {
     {
       scope: "user",
       installPath: PLUGIN_ROOT,
-      version: "1.0.0",
+      version: "1.1.0",
       installedAt: nowIso,
       lastUpdated: nowIso,
     },
@@ -73,12 +73,22 @@ if (fs.existsSync(claudeDir)) {
   const cs = readJsonOr(settingsPath, {});
   if (!cs.enabledPlugins) cs.enabledPlugins = {};
   cs.enabledPlugins["kv-cache-guard@local"] = true;
-  if (typeof cs.autoCompactWindow !== "number" || cs.autoCompactWindow > 160000) {
-    cs.autoCompactWindow = 150000;
+  if (typeof cs.autoCompactWindow !== "number" || cs.autoCompactWindow > 95000) {
+    cs.autoCompactWindow = 95000;
   }
   if (!cs.modelSettings) cs.modelSettings = {};
-  if (cs.modelSettings["claude-opus-5-6"]?.autoCompactWindow > 160000) {
-    cs.modelSettings["claude-opus-5-6"].autoCompactWindow = 160000;
+  if (
+    !cs.modelSettings["claude-opus-5-6"] ||
+    typeof cs.modelSettings["claude-opus-5-6"].autoCompactWindow !== "number" ||
+    cs.modelSettings["claude-opus-5-6"].autoCompactWindow > 100000
+  ) {
+    cs.modelSettings["claude-opus-5-6"] = {
+      ...(cs.modelSettings["claude-opus-5-6"] || {}),
+      autoCompactWindow: 100000,
+    };
+  }
+  if (Array.isArray(cs.autoMode?.environment)) {
+    cs.autoMode.environment = [...new Set(cs.autoMode.environment)];
   }
   cs.statusLine = {
     type: "command",
@@ -116,6 +126,8 @@ if (fs.existsSync(piAgentDir)) {
     (entry) => entry === PLUGIN_SLASH || entry === PLUGIN_ROOT || entry === ghUrl
   );
   if (!already) piSettings.packages.push(PLUGIN_SLASH);
+  piSettings.images = { ...(piSettings.images || {}), autoResize: true };
+  if (!piSettings.cacheWarming) piSettings.cacheWarming = "streaming";
   atomicWriteJson(piSettingsPath, piSettings);
   console.log("[Pi CLI] Registered package in ~/.pi/agent/settings.json ->", PLUGIN_SLASH);
 } else {
