@@ -1,5 +1,14 @@
 {
   "name": "kv-cache-guard",
-  "description": "Shared mechanical KV-cache and context optimizer plugin for Claude Code, Antigravity, and Pi",
-  "version": "1.3.0"
+  "description": "Sets the Claude Code settings that save tokens, chosen from your own logs, and shows where your tokens go. Also works in Pi.",
+  "version": "2.0.0",
+  "author": {
+    "name": "André Silva"
+  },
+  "agents": [
+    "./claude/agents/light.md"
+  ],
+  "skills": [
+    "./claude/skills/"
+  ]
 }

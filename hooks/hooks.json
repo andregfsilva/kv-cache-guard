@@ -1,68 +1,26 @@
 {
-  "description": "Mechanical KV-cache CAS deduplication, automatic argument bounding, and working-set metadata restoration",
+  "description": "Measures your Claude Code logs once a week in the background, adjusts the settings that save tokens, and times automatic compactions",
   "hooks": {
     "SessionStart": [
       {
+        "matcher": "startup|resume",
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/adapters/cli.mjs\" claude-hook",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/adapters/cli.mjs\" claude-hook",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "PreToolUse": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/adapters/cli.mjs\" claude-hook",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/adapters/cli.mjs\" claude-hook",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "PostToolUseFailure": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/adapters/cli.mjs\" claude-hook",
-            "timeout": 5
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/adapters/cli.mjs\" session-start; exit 0",
+            "timeout": 10
           }
         ]
       }
     ],
     "PreCompact": [
       {
+        "matcher": "auto",
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/adapters/cli.mjs\" claude-hook",
-            "timeout": 5
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/adapters/cli.mjs\" pre-compact; exit 0",
+            "timeout": 10
           }
         ]
       }
