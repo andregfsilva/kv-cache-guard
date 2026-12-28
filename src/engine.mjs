@@ -1,4 +1,4 @@
-// Shared Mechanical KV-Cache & Context Engine (v1.1.1) for Claude Code, Antigravity (AGY), and Pi.
+// Shared Mechanical KV-Cache & Context Engine (v1.2.0) for Claude Code, Antigravity (AGY), and Pi.
 //
 // Correct-by-Design Properties:
 // 1. Purely Mechanical Harness Control: Zero prose rules, zero subagent lectures, zero user
@@ -39,15 +39,16 @@ export const IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif", ".b
 const HEAVY_LOG_EXTS = new Set([".jsonl", ".log", ".ndjson", ".csv", ".tsv", ".sql", ".dump"]);
 const HEAVY_LOCK_NAMES = new Set(["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "cargo.lock"]);
 
-const HEAVY_RAW_READ_BYTES = 120 * 1024;
+// Ported from rlouf/ansi executor.rs (MAX_OUTPUT_CHARS = 12_000) & runner.rs (~60k-80k compaction envelope)
+const HEAVY_RAW_READ_BYTES = 64 * 1024;
 const AUTO_BOUND_LINES = 200;
-const PROJECT_MAX_CHARS = 20 * 1024;
-const PROJECT_HEAD_CHARS = 11 * 1024;
-const PROJECT_TAIL_CHARS = 7 * 1024;
+const PROJECT_MAX_CHARS = 12 * 1024;
+const PROJECT_HEAD_CHARS = 6 * 1024;
+const PROJECT_TAIL_CHARS = 5 * 1024;
 const CACHE_TTL_MS = 5 * 60 * 1000;
 const WEBFETCH_TTL_MS = 15 * 60 * 1000;
 const BASE_SYS_TOKENS = 18_000;
-const HARD_EPOCH_CEILING = 98_000;
+const HARD_EPOCH_CEILING = 80_000;
 const MAX_SESSIONS_KEPT = 64;
 // Property: resident and edited ledgers cannot exceed fixed bounds; oldest turn entries are evicted.
 const MAX_RESIDENT_FILES = 128;
@@ -492,7 +493,7 @@ function applyEvent(state, ev) {
           (ev.cacheReadTokens || 0) < state.contextTokens * 0.35;
         state.contextTokens = totalCtx;
         const boundedLive = Math.min(totalCtx, Math.max(BASE_SYS_TOKENS, state.liveWorkingSetTokens));
-        const dead = Math.max(0, totalCtx - boundedLive);
+        const dead = Math.max(0, totalCtx - boundedLive, Math.min(totalCtx, state.ephemeralVisionTokens || 0));
         state.deadPrefixTokens = dead;
         state.cumulativeDeadTax += ttlMiss ? dead * 1.25 : dead * 0.10;
         if (ttlMiss) state.ttlExpiries += 1;
@@ -1013,12 +1014,13 @@ export function evaluatePreTool(req) {
 
   let rewrite = undefined;
   let savedByRewrite = 0;
+  // Bound any non-image file >64 KB read without an explicit <=800-line window (eliminates 1.64 MB full-file dumps in Pi/Claude/AGY)
   if (
     !req.command &&
     !isImage &&
-    reqEnd - reqStart > 1200 &&
-    stat.size > HEAVY_RAW_READ_BYTES &&
-    (HEAVY_LOG_EXTS.has(ext) || HEAVY_LOCK_NAMES.has(baseName))
+    reqEnd - reqStart > 800 &&
+    (stat.size > HEAVY_RAW_READ_BYTES ||
+      (stat.size > 32 * 1024 && (HEAVY_LOG_EXTS.has(ext) || HEAVY_LOCK_NAMES.has(baseName))))
   ) {
     reqEnd = reqStart + AUTO_BOUND_LINES - 1;
     rewrite = { startLine: reqStart, endLine: reqEnd };
@@ -1186,14 +1188,14 @@ export function recordTurnUsage(req) {
   const resetCost = 1.25 * Math.min(B, 32_000) + 3_500;
 
   const skiRentalOptimal =
-    state.contextTokens >= 82_000 &&
-    D >= 32_000 &&
+    state.contextTokens >= 68_000 &&
+    D >= 24_000 &&
     state.cumulativeDeadTax >= resetCost;
 
   const coldTtlOptimal =
     prevIdleMs > CACHE_TTL_MS &&
-    state.contextTokens >= 70_000 &&
-    D >= 28_000;
+    state.contextTokens >= 58_000 &&
+    D >= 20_000;
 
   const hardCeiling = state.contextTokens >= HARD_EPOCH_CEILING;
 
@@ -1408,7 +1410,7 @@ export function projectOutputText(rawText, meta = {}) {
 export function printReport() {
   ensureDirs();
   const globalStats = readJsonSafe(GLOBAL_METRICS_FILE, {});
-  console.log("=== kv-cache-guard v1.1.1 — Global Plugin Metrics ===");
+  console.log("=== kv-cache-guard v1.2.0 — Global Plugin Metrics ===");
   console.log(JSON.stringify(globalStats, null, 2));
   const snaps = fs.readdirSync(SESSIONS_DIR)
     .filter((n) => n.endsWith(".snap.json"))

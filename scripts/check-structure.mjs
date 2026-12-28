@@ -116,7 +116,7 @@ if (!removalFunction || children(removalFunction, node => ts.isIfStatement(node)
 if (children(pi, node => ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "getSessionFile").length === 0) fail("session fallback reads manager identity");
 if (children(pi, node => ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "randomUUID").length === 0) fail("adapter instance nonce");
 const pkg = JSON.parse(source("package.json"));
-if (pkg.version !== "1.1.1") fail("package release invariant");
+if (pkg.version !== "1.2.0") fail("package release invariant");
 const requiredPackageFiles = ["README.md", "LICENSE", "package.json", "install.mjs", "src", "adapters", "hooks", "hooks.json", "plugin.json", ".claude-plugin"];
 if (!Array.isArray(pkg.files) || pkg.files.length !== requiredPackageFiles.length || requiredPackageFiles.some((file, index) => pkg.files[index] !== file)) fail("package allowlist must contain the required distributable shape");
 for (const excluded of [".pi", "scripts", "package-lock.json", "node_modules"]) {

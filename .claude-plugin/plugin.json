@@ -1,5 +1,5 @@
 {
   "name": "kv-cache-guard",
   "description": "Shared mechanical KV-cache and context optimizer plugin for Claude Code, Antigravity, and Pi",
-  "version": "1.1.0"
+  "version": "1.2.0"
 }

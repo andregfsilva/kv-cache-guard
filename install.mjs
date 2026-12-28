@@ -62,7 +62,7 @@ if (fs.existsSync(claudeDir)) {
     {
       scope: "user",
       installPath: PLUGIN_ROOT,
-      version: "1.1.1",
+      version: "1.2.0",
       installedAt: nowIso,
       lastUpdated: nowIso,
     },
@@ -73,19 +73,23 @@ if (fs.existsSync(claudeDir)) {
   const cs = readJsonOr(settingsPath, {});
   if (!cs.enabledPlugins) cs.enabledPlugins = {};
   cs.enabledPlugins["kv-cache-guard@local"] = true;
-  if (typeof cs.autoCompactWindow !== "number" || cs.autoCompactWindow > 95000) {
-    cs.autoCompactWindow = 95000;
+  if (typeof cs.autoCompactWindow !== "number" || cs.autoCompactWindow > 85000) {
+    cs.autoCompactWindow = 85000;
   }
   if (!cs.modelSettings) cs.modelSettings = {};
   if (
     !cs.modelSettings["claude-opus-5-6"] ||
     typeof cs.modelSettings["claude-opus-5-6"].autoCompactWindow !== "number" ||
-    cs.modelSettings["claude-opus-5-6"].autoCompactWindow > 100000
+    cs.modelSettings["claude-opus-5-6"].autoCompactWindow > 90000
   ) {
     cs.modelSettings["claude-opus-5-6"] = {
       ...(cs.modelSettings["claude-opus-5-6"] || {}),
-      autoCompactWindow: 100000,
+      autoCompactWindow: 90000,
     };
+  }
+  if (!cs.env) cs.env = {};
+  if (!cs.env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS || Number(cs.env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS) > 2) {
+    cs.env.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS = "2";
   }
   if (Array.isArray(cs.autoMode?.environment)) {
     cs.autoMode.environment = [...new Set(cs.autoMode.environment)];

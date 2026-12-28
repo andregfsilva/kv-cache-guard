@@ -157,12 +157,13 @@ export default function (pi: ExtensionAPI) {
         errorMessage: errText,
       });
 
-      const projectable = new Set(["bash", "powershell", "grep", "find", "ls"]);
+      const projectable = new Set(["bash", "powershell", "grep", "find", "ls", "codemode", "read"]);
       if (!projectable.has(event.toolName) || !Array.isArray(event.content)) return;
 
       let anyChanged = false;
       const nextContent = event.content.map((part) => {
         if (part.type !== "text" || typeof part.text !== "string") return part;
+        if (event.toolName === "read" && part.text.length <= 24 * 1024) return part;
         const proj = projectOutputText(part.text, { harness: "pi", sessionId: sid, cwd: ctx.cwd });
         if (proj.changed) {
           anyChanged = true;
