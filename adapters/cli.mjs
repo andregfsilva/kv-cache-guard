@@ -1,300 +1,161 @@
 #!/usr/bin/env node
-// Protocol adapter for command-hook harnesses (Claude Code & Antigravity) + telemetry CLI.
-// Speaks each harness's native JSON hook contract silently (zero prose advisories).
+// Every command, and the hooks of Claude Code and Antigravity. A hook never fails a session: on any error it stays
+// silent (Claude Code) or answers "allow" (Antigravity, where that means: ask for permission as usual).
 
 import fs from "node:fs";
+import path from "node:path";
 import process from "node:process";
-import {
-  buildCompactionBrief,
-  evaluatePreTool,
-  loadSessionState,
-  printDoctor,
-  printReport,
-  projectOutputText,
-  recordPostTool,
-  recordTurnUsage,
-  recordUserPrompt,
-  resetEpoch,
-  saveWorkingSetMarkdown,
-} from "../src/engine.mjs";
+import { ConfigError, explain } from "../src/config-file.mjs";
 
-function readTailUsageFromClaudeTranscript(transcriptPath) {
-  if (!transcriptPath || !fs.existsSync(transcriptPath)) return null;
+const HELP = `kv-cache-guard ${version()}: sets the Claude Code settings that save tokens for you, and shows where tokens go
+
+  audit             where your tokens go, from Claude Code's own logs on this computer
+  compare           cost per answer before and after the settings were changed
+  apply             measure now and apply the automatic settings (also turns them on again after undo)
+  apply <name...>   also let this plugin decide a value that you had set yourself; undo puts yours back:
+                      window            autoCompactWindow, the size at which long chats are summarised
+                      skills            skillListingMaxDescChars, the length of skill descriptions
+                      output-limit      bashOutputMaxChars, the longest command output that Claude sees whole
+                      cache             promptCacheTtl, how long the prompt cache of a chat lives
+                      agent-cache       subagentPromptCacheTtl, the same for subagents
+                    or apply a choice that changes what you get:
+                      sonnet-agents     subagents run on Sonnet unless a model is named
+                      block-connectors  block connectors that you did not use in the last 30 days
+                      effort-high       effort high where you saved xhigh
+                      status-line       context size, cache time left and rebuild cost
+  undo              take back every setting this plugin changed, and stop changing settings
+  status            what is set now
+  clip              shorten long text from standard input`;
+
+function version() {
+  return JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
+}
+
+async function stdin() {
+  let text = "";
+  for await (const chunk of process.stdin) text += chunk;
+  return text;
+}
+
+const say = (text) => process.stdout.write(`${text}\n`);
+
+async function antigravity() {
+  const pass = { decision: "allow" };
   try {
-    const st = fs.statSync(transcriptPath);
-    const chunkBytes = Math.min(st.size, 256 * 1024);
-    const fd = fs.openSync(transcriptPath, "r");
-    const buf = Buffer.alloc(chunkBytes);
-    try {
-      fs.readSync(fd, buf, 0, chunkBytes, st.size - chunkBytes);
-    } finally {
-      fs.closeSync(fd);
-    }
-    const lines = buf.toString("utf8").split("\n");
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const l = lines[i].trim();
-      if (!l) continue;
-      try {
-        const row = JSON.parse(l);
-        if (row.type === "assistant" && row.isSidechain !== true && row.message?.usage) {
-          const u = row.message.usage;
-          return {
-            model: row.message.model || "",
-            inputTokens: Number(u.input_tokens) || 0,
-            cacheWriteTokens: Number(u.cache_creation_input_tokens) || 0,
-            cacheReadTokens: Number(u.cache_read_input_tokens) || 0,
-            outputTokens: Number(u.output_tokens) || 0,
-          };
-        }
-      } catch {}
-    }
-  } catch {}
-  return null;
+    const { firstLinesNote, firstLinesOf, firstRequest, locate, FIRST_LINES } = await import("../src/engine.mjs");
+    const call = JSON.parse(await stdin());
+    const { name, args = {} } = call.toolCall ?? {};
+    if (call.hookEventName !== "PreToolUse" || name !== "read_file") return pass;
+    if (args.StartLine !== undefined || args.EndLine !== undefined || args.ByteOffset !== undefined) return pass;
+    const place = locate(args.Path, call.workspacePaths?.[0] ?? call.cwd);
+    if (!place || firstLinesOf(place.file) === 0 || !firstRequest(call.conversationId, place.key)) return pass;
+    return { ...pass, overwrite: { StartLine: 1, EndLine: FIRST_LINES }, reason: firstLinesNote(place.file, "Repeat the call, or pass StartLine and EndLine, for more.") };
+  } catch {
+    return pass;
+  }
 }
 
-function handleClaudeHook(call) {
-  const event = call.hook_event_name;
-  const sessionId = call.session_id || "default";
-  const cwd = call.cwd || process.cwd();
-  const transcriptPath = String(call.transcript_path || "");
-  const isSubagent = transcriptPath.split("\\").join("/").includes("/subagents/");
-
-  if (event === "SessionStart") {
-    if (call.source === "compact" || call.source === "clear") {
-      const brief = call.source === "compact" ? buildCompactionBrief("claude", sessionId, cwd) : "";
-      resetEpoch("claude", sessionId, cwd);
-      if (call.source === "compact" && brief.trim()) {
-        return {
-          hookSpecificOutput: {
-            hookEventName: "SessionStart",
-            additionalContext: brief,
-          },
-        };
-      }
-    } else if (call.source === "resume") {
-      saveWorkingSetMarkdown("claude", sessionId, cwd);
+async function run([command = "help", ...names]) {
+  switch (command) {
+    case "session-start": {
+      const { sessionStart } = await import("../src/tune.mjs");
+      const answer = sessionStart();
+      if (answer) say(JSON.stringify(answer));
+      return;
     }
-    return null;
-  }
-
-  if (event === "PreCompact") {
-    saveWorkingSetMarkdown("claude", sessionId, cwd);
-    return null;
-  }
-
-  if (event === "UserPromptSubmit") {
-    if (call.prompt) recordUserPrompt("claude", sessionId, cwd, call.prompt);
-    return null;
-  }
-
-  if (event === "PreToolUse") {
-    const toolName = call.tool_name || "";
-    const input = call.tool_input || {};
-    const filePath = input.file_path || input.path || input.notebook_path;
-    const offset = Number(input.offset) || 1;
-    const limit = Number(input.limit) || 0;
-    const startLine = offset;
-    const endLine = limit > 0 ? offset + limit - 1 : 0;
-
-    const decision = evaluatePreTool({
-      harness: "claude",
-      sessionId,
-      cwd,
-      toolName,
-      filePath,
-      startLine,
-      endLine,
-      command: input.command,
-      rawInput: input,
-    });
-
-    if (!decision.allow) {
-      return {
-        hookSpecificOutput: {
-          hookEventName: "PreToolUse",
-          permissionDecision: "deny",
-          permissionDecisionReason: decision.reason,
-        },
-      };
-    }
-
-    if (decision.rewrite) {
-      const updatedInput = decision.rewrite.fullInput ? decision.rewrite.fullInput : { ...input };
-      if (decision.rewrite.command !== undefined) {
-        updatedInput.command = decision.rewrite.command;
+    case "pre-compact": {
+      const input = JSON.parse(await stdin());
+      if ((await import("../src/tune.mjs")).holdCompaction(input)) {
+        say(JSON.stringify({ decision: "block", reason: "kv-cache-guard: going on without a summary is cheaper for now; Claude Code asks again at a later step" }));
       }
-      if (decision.rewrite.startLine !== undefined && decision.rewrite.endLine !== undefined) {
-        updatedInput.offset = decision.rewrite.startLine;
-        updatedInput.limit = decision.rewrite.endLine - decision.rewrite.startLine + 1;
-      }
-      return {
-        hookSpecificOutput: {
-          hookEventName: "PreToolUse",
-          permissionDecision: "allow",
-          updatedInput,
-        },
-      };
+      return;
     }
-    return null;
-  }
-
-  if (event === "PostToolUse" || event === "PostToolUseFailure") {
-    const toolName = call.tool_name || "";
-    const input = call.tool_input || {};
-    const filePath = input.file_path || input.path || input.notebook_path;
-    const respStr = typeof call.tool_response === "string" ? call.tool_response : JSON.stringify(call.tool_response || call.error || "");
-    const isError =
-      event === "PostToolUseFailure" ||
-      Boolean(call.tool_response?.is_error) ||
-      respStr.includes('"is_error":true');
-
-    recordPostTool({
-      harness: "claude",
-      sessionId,
-      cwd,
-      toolName,
-      filePath,
-      isError,
-      errorMessage: isError ? respStr.slice(0, 240) : "",
-    });
-
-    if (!isSubagent && transcriptPath) {
-      const usage = readTailUsageFromClaudeTranscript(transcriptPath);
-      if (usage) {
-        recordTurnUsage({
-          harness: "claude",
-          sessionId,
-          cwd,
-          autoCompactCapable: false,
-          ...usage,
-        });
-      }
+    case "background-run":
+      return (await import("../src/tune.mjs")).backgroundRun();
+    case "agy-hook":
+      return say(JSON.stringify(await antigravity()));
+    case "claude-hook": // hooks of version 1 that are still registered somewhere
+      return;
+    case "claude-status": {
+      const { statusText } = await import("../src/status.mjs");
+      return say(statusText(JSON.parse(await stdin())));
     }
-    return null;
+    case "clip": {
+      const { trimOutput } = await import("../src/engine.mjs");
+      process.stdout.write(trimOutput(await stdin()));
+      return;
+    }
+    case "audit": {
+      const { currentChanges, leftAlone, measure, readState } = await import("../src/tune.mjs");
+      const { auditText } = await import("../src/report.mjs");
+      const { log, advice } = measure();
+      const left = readState().off ? ["every setting, because you ran undo. To let this plugin choose again, run /kv-cache-guard:apply"] : leftAlone(advice);
+      return say(auditText(log, advice, currentChanges(), left));
+    }
+    case "compare": {
+      const { readState } = await import("../src/tune.mjs");
+      const { compareText } = await import("../src/report.mjs");
+      const { ownCalls, readLogs, totalsOf } = await import("../src/usage.mjs");
+      const { appliedAt, before } = readState();
+      if (!appliedAt) return say("kv-cache-guard has not changed any setting yet, so there is nothing to compare.");
+      const calls = ownCalls(readLogs());
+      const old = before ?? totalsOf(calls.filter(({ call }) => call.t < appliedAt));
+      return say(`Settings changed on ${new Date(appliedAt).toLocaleDateString()}\n\n${compareText(old, totalsOf(calls.filter(({ call }) => call.t >= appliedAt)))}`);
+    }
+    case "apply": {
+      const tune = await import("../src/tune.mjs");
+      const known = [...tune.HAND_OVER, ...tune.OPTIONAL];
+      const unknown = names.filter((name) => !known.includes(name));
+      if (unknown.length > 0) throw new ConfigError(`unknown choice: ${unknown.join(", ")}. Choose from: ${known.join(", ")}.`);
+      tune.switchOn();
+      const { lines, advice } = tune.runAutomatic(names);
+      const optional = names.filter((name) => tune.OPTIONAL.includes(name));
+      if (optional.length > 0) lines.push(...tune.applyOptional(optional, advice).lines);
+      const left = tune.leftAlone(advice);
+      if (lines.length > 0) say([...lines.map((line) => `- ${line}`), "", "New chats use these settings. Take them back with: undo"].join("\n"));
+      else say(left.length > 0 ? "Nothing was changed." : "Nothing to change: the automatic settings are already right.");
+      if (left.length > 0) say(["Left alone:", ...left.map((line) => `- ${line}`)].join("\n"));
+      const offer = names.length === 0 && tune.optionalText(advice);
+      if (offer) say(offer);
+      return;
+    }
+    case "undo": {
+      const { lines } = (await import("../src/tune.mjs")).undo();
+      return say([...(lines.length > 0 ? lines : ["Nothing to undo."]), "kv-cache-guard will not change settings again until you run apply. Its light agent stays until you remove the plugin."].join("\n"));
+    }
+    case "status":
+    case "doctor":
+    case "report": {
+      const { currentChanges, oldValues, readState } = await import("../src/tune.mjs");
+      const state = readState();
+      const changes = currentChanges();
+      return say(
+        [
+          `kv-cache-guard ${version()}`,
+          `Automatic settings: ${state.off ? "off (turn on with apply)" : "on"}`,
+          `Last measured: ${state.lastRun ? new Date(state.lastRun).toLocaleString() : "not yet"}`,
+          ...(changes.length > 0 ? ["Set by this plugin:", ...changes.map((line) => `- ${line}`)] : ["Set by this plugin: nothing"]),
+          ...oldValues(),
+        ].join("\n")
+      );
+    }
+    case "help":
+    case "--help":
+    case "-h":
+      return say(HELP);
+    case "--version":
+      return say(version());
+    default:
+      throw new ConfigError(`unknown command: ${command}\n\n${HELP}`);
   }
-
-  return null;
 }
 
-function handleClaudeStatus(call) {
-  const sessionId = call.session_id || "default";
-  const cwd = call.cwd || process.cwd();
-  const usage = readTailUsageFromClaudeTranscript(call.transcript_path);
-  const state = loadSessionState("claude", sessionId, cwd);
-  const ctx = usage
-    ? usage.inputTokens + usage.cacheWriteTokens + usage.cacheReadTokens
-    : state.contextTokens;
-  const live = Math.min(ctx, Math.max(18_000, state.liveWorkingSetTokens));
-  const dead = Math.max(0, ctx - live);
-  const savedK = Math.round((state.stats.tokensSavedEst || 0) / 1000);
-  const hits = state.stats.duplicateReadsShortCircuited || 0;
-  process.stdout.write(
-    `KV ${Math.round(ctx / 1000)}k (live ${Math.round(live / 1000)}k · dead ${Math.round(dead / 1000)}k) | cas ${hits} (-${savedK}k)\n`
-  );
-}
-
-function handleAgyHook(call) {
-  const event = call.hookEventName;
-  const sessionId = call.conversationId || "default";
-  const cwd = call.cwd || (Array.isArray(call.workspacePaths) && call.workspacePaths[0]) || process.cwd();
-
-  if (call.lastUserInput) {
-    recordUserPrompt("agy", sessionId, cwd, call.lastUserInput);
-  }
-
-  if (event === "PreToolUse") {
-    const tc = call.toolCall || {};
-    const toolName = tc.name || "";
-    const args = tc.args || {};
-    const filePath = args.Path || args.AbsolutePath || args.file_path || args.path;
-    const startLine = Number(args.StartLine || args.StartLineNumber || args.offset) || 1;
-    const endLine = Number(args.EndLine || args.EndLineNumber) || 0;
-    const command = args.CommandLine || args.command;
-
-    const decision = evaluatePreTool({
-      harness: "agy",
-      sessionId,
-      cwd,
-      toolName,
-      filePath,
-      startLine,
-      endLine,
-      command,
-      rawInput: args,
-    });
-
-    if (!decision.allow) {
-      return { decision: "deny", reason: decision.reason };
-    }
-
-    if (decision.rewrite) {
-      const overwrite = {};
-      if (decision.rewrite.command !== undefined) {
-        overwrite[args.CommandLine !== undefined ? "CommandLine" : "command"] = decision.rewrite.command;
-      }
-      if (decision.rewrite.startLine !== undefined && decision.rewrite.endLine !== undefined) {
-        overwrite.StartLine = decision.rewrite.startLine;
-        overwrite.EndLine = decision.rewrite.endLine;
-      }
-      if (decision.rewrite.agyImageMedium) {
-        overwrite.ImageOptions = { MediaResolution: "medium" };
-      }
-      if (decision.rewrite.agyDocLow) {
-        overwrite.DocumentOptions = { MediaResolution: "low" };
-      }
-      return { decision: "allow", overwrite };
-    }
-    return { decision: "allow" };
-  }
-
-  if (event === "PostToolUse") {
-    const tc = call.toolCall || {};
-    const args = tc.args || {};
-    const filePath = args.Path || args.AbsolutePath || args.file_path || args.path;
-    recordPostTool({
-      harness: "agy",
-      sessionId,
-      cwd,
-      toolName: tc.name || "",
-      filePath,
-      isError: Boolean(call.error),
-      errorMessage: call.error || "",
-    });
-    return {};
-  }
-
-  return {};
-}
-
-async function readStdinText() {
-  let out = "";
-  for await (const chunk of process.stdin) out += chunk;
-  return out;
-}
-
-const cmd = process.argv[2] || "report";
+const QUIET = new Set(["session-start", "pre-compact", "background-run", "claude-status", "claude-hook"]);
 try {
-  if (cmd === "report" || cmd === "status") {
-    printReport();
-  } else if (cmd === "doctor") {
-    printDoctor();
-  } else if (cmd === "clip") {
-    const raw = await readStdinText();
-    process.stdout.write(projectOutputText(raw).text);
-  } else if (cmd === "claude-status") {
-    const raw = await readStdinText();
-    if (raw.trim()) handleClaudeStatus(JSON.parse(raw));
-  } else if (cmd === "claude-hook") {
-    const raw = await readStdinText();
-    if (raw.trim()) {
-      const res = handleClaudeHook(JSON.parse(raw));
-      if (res !== null && res !== undefined) process.stdout.write(JSON.stringify(res));
-    }
-  } else if (cmd === "agy-hook") {
-    const raw = await readStdinText();
-    const res = raw.trim() ? handleAgyHook(JSON.parse(raw)) : {};
-    process.stdout.write(JSON.stringify(res ?? {}));
+  await run(process.argv.slice(2));
+} catch (err) {
+  if (!QUIET.has(process.argv[2])) {
+    process.stderr.write(`kv-cache-guard: ${explain(err)}\n`);
+    process.exitCode = 1;
   }
-} catch {
-  if (cmd === "agy-hook") process.stdout.write("{}");
 }
