@@ -1,4 +1,4 @@
-// Shared Mechanical KV-Cache & Context Engine (v1.2.0) for Claude Code, Antigravity (AGY), and Pi.
+// Shared Mechanical KV-Cache & Context Engine (v1.3.0) for Claude Code, Antigravity (AGY), and Pi.
 //
 // Correct-by-Design Properties:
 // 1. Purely Mechanical Harness Control: Zero prose rules, zero subagent lectures, zero user
@@ -34,8 +34,11 @@ export const CACHE_ROOT = path.join(HOME, ".cache", "kv-cache-guard");
 const SESSIONS_DIR = path.join(CACHE_ROOT, "sessions");
 const SPILL_DIR = path.join(CACHE_ROOT, "spill");
 const GLOBAL_METRICS_FILE = path.join(CACHE_ROOT, "metrics.json");
+const INTERCEPTIONS_FILE = path.join(CACHE_ROOT, "interceptions.jsonl");
+const MAX_INTERCEPTIONS_KEPT = 200;
 
 export const IMAGE_EXTS = new Set([".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".ico", ".tiff", ".heic", ".heif"]);
+const DOC_EXTS = new Set([".pdf", ".docx", ".doc", ".pptx", ".ppt", ".odt", ".odp"]);
 const HEAVY_LOG_EXTS = new Set([".jsonl", ".log", ".ndjson", ".csv", ".tsv", ".sql", ".dump"]);
 const HEAVY_LOCK_NAMES = new Set(["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "cargo.lock"]);
 
@@ -91,6 +94,28 @@ export function readJsonSafe(targetPath, fallback) {
   } catch {
     return fallback;
   }
+}
+
+function recordInterception(harness, action, target, savedTokens) {
+  try {
+    ensureDirs();
+    const row = JSON.stringify({
+      at: new Date().toISOString(),
+      harness,
+      action,
+      target: String(target || "").slice(0, 120),
+      savedTokens: Math.round(Number(savedTokens) || 0),
+    });
+    fs.appendFileSync(INTERCEPTIONS_FILE, `${row}\n`, "utf8");
+    const st = fs.statSync(INTERCEPTIONS_FILE, { throwIfNoEntry: false });
+    if (st && st.size > 48 * 1024) {
+      const lines = fs.readFileSync(INTERCEPTIONS_FILE, "utf8").split("\n").filter(Boolean);
+      const kept = lines.slice(-MAX_INTERCEPTIONS_KEPT);
+      const tmp = `${INTERCEPTIONS_FILE}.tmp.${process.pid}`;
+      fs.writeFileSync(tmp, `${kept.join("\n")}\n`, "utf8");
+      fs.renameSync(tmp, INTERCEPTIONS_FILE);
+    }
+  } catch {}
 }
 
 function bumpGlobalMetrics(delta) {
@@ -642,6 +667,32 @@ function parseSedRead(words) {
   return { rawPath: rest[1], startLine, endLine };
 }
 
+function parsePowerShellGetContent(words) {
+  let rawPath = null;
+  let endLine = 1_000_000_000;
+  const args = words.slice(1);
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    const low = a.toLowerCase();
+    if ((low === "-path" || low === "-literalpath") && i + 1 < args.length) {
+      if (rawPath !== null) return null;
+      rawPath = args[++i];
+    } else if ((low === "-totalcount" || low === "-head" || low === "-first") && i + 1 < args.length) {
+      const n = parsePositiveInt(args[++i]);
+      if (n <= 0) return null;
+      endLine = n;
+    } else if (low === "-raw" || low === "-encoding" || low === "-erroraction") {
+      if (low === "-encoding" || low === "-erroraction") i += 1;
+    } else if (a.startsWith("-")) {
+      return null;
+    } else {
+      if (rawPath !== null) return null;
+      rawPath = a;
+    }
+  }
+  return rawPath ? { rawPath, startLine: 1, endLine } : null;
+}
+
 function parseHeadRead(words) {
   let count = 10;
   const files = [];
@@ -740,11 +791,15 @@ function inspectShellCommand(commandLine, cwd) {
   if (remaining.length === 1 && !remaining[0].hasPipeOrRedirect) {
     const w = remaining[0].words;
     const bin = (w[0] || "").split("\\").join("/").split("/").at(-1).toLowerCase();
-    if (["cat", "type", "get-content", "gc"].includes(bin)) {
+    if (bin === "cat" || bin === "type") {
       const nonFlags = w.slice(1).filter((arg) => !arg.startsWith("-"));
       if (nonFlags.length === 1) {
         return { kind: "single_file_read", effectiveCwd, rawPath: nonFlags[0], startLine: 1, endLine: 1_000_000_000 };
       }
+    }
+    if (bin === "get-content" || bin === "gc") {
+      const parsed = parsePowerShellGetContent(w);
+      if (parsed) return { kind: "single_file_read", effectiveCwd, ...parsed };
     }
     if (bin === "sed" || bin === "sed.exe") {
       const parsed = parseSedRead(w);
@@ -875,6 +930,7 @@ export function evaluatePreTool(req) {
           visionPayloadsDownscaled: chromeOpt.downscaledCount,
           estimatedTokensSaved: chromeOpt.savedTokens,
         });
+        recordInterception(req.harness, "chrome_scale_0.5", toolName, chromeOpt.savedTokens);
       }
       if (chromeOpt.updatedInput) {
         return { allow: true, rewrite: { fullInput: chromeOpt.updatedInput } };
@@ -895,15 +951,19 @@ export function evaluatePreTool(req) {
     return { allow: true };
   }
 
-  // 3. Workspace-generation-keyed Grep / grep_search CAS deduplication
-  if (toolLower === "grep" || toolLower === "grep_search") {
+  // 3. Workspace-generation-keyed Search & Directory Listing CAS (Grep, Glob, find, ls, list_dir)
+  const searchTools = new Set(["grep", "grep_search", "glob", "find_by_name", "find", "ls", "list_dir"]);
+  if (searchTools.has(toolLower)) {
     const raw = req.rawInput || {};
-    const pattern = raw.pattern || raw.Query || raw.query || "";
-    if (pattern) {
-      const scope = raw.path || raw.SearchPath || "";
-      const glob = raw.glob || raw.Includes || "";
-      const mode = raw.output_mode || "";
-      const qKey = `q:${crypto.createHash("sha1").update(JSON.stringify([pattern, scope, glob, mode])).digest("hex").slice(0, 16)}`;
+    const sigObj = [
+      toolLower,
+      raw.pattern || raw.Query || raw.query || raw.Pattern || "",
+      raw.path || raw.SearchPath || raw.SearchDirectory || raw.DirectoryPath || "",
+      raw.glob || raw.Includes || raw.Extensions || "",
+      raw.output_mode || raw.MaxDepth || "",
+    ];
+    if (sigObj.some((v, idx) => idx > 0 && String(v) !== "") || toolLower === "ls") {
+      const qKey = `q:${crypto.createHash("sha1").update(JSON.stringify(sigObj)).digest("hex").slice(0, 16)}`;
       const prevQ = state.residentQueries?.[qKey];
       if (prevQ && prevQ.gen === (state.mutationGen || 0)) {
         const lastRef = state.recentRefusals[qKey];
@@ -913,12 +973,13 @@ export function evaluatePreTool(req) {
             key: qKey,
             rangeKey: "q",
             isSearch: true,
-            savedTokens: 650,
+            savedTokens: 600,
           });
-          bumpGlobalMetrics({ duplicateSearchesShortCircuited: 1, estimatedTokensSaved: 650 });
+          bumpGlobalMetrics({ duplicateSearchesShortCircuited: 1, estimatedTokensSaved: 600 });
+          recordInterception(req.harness, "search_cas_hit", `${toolLower}(${sigObj[1] || sigObj[2] || "."})`, 600);
           return {
             allow: false,
-            reason: `[KV-CAS] identical grep query already ran at turn #${prevQ.turnSeq} with no file changes since; reuse matches in context.`,
+            reason: `[KV-CAS] identical ${toolLower} query already ran at turn #${prevQ.turnSeq} with no file changes since; reuse results in context.`,
           };
         }
       }
@@ -945,6 +1006,7 @@ export function evaluatePreTool(req) {
             savedTokens: 2200,
           });
           bumpGlobalMetrics({ duplicateReadsShortCircuited: 1, estimatedTokensSaved: 2200 });
+          recordInterception(req.harness, "url_cas_hit", url, 2200);
           return {
             allow: false,
             reason: `[KV-CAS] ${url} already fetched at turn #${prevU.turnSeq}; reuse content in context.`,
@@ -973,6 +1035,7 @@ export function evaluatePreTool(req) {
         unboundedInputsAutoRewritten: 1,
         estimatedTokensSaved: shellCheck.savedTokens,
       });
+      recordInterception(req.harness, "cmd_auto_bound", shellCheck.command, shellCheck.savedTokens);
       return { allow: true, rewrite: { command: shellCheck.command } };
     }
     if (shellCheck.kind === "single_file_read") {
@@ -1029,9 +1092,10 @@ export function evaluatePreTool(req) {
       unboundedInputsAutoRewritten: 1,
       estimatedTokensSaved: savedByRewrite,
     });
+    recordInterception(req.harness, "read_auto_200L", can.display, savedByRewrite);
   }
 
-  // Antigravity automatic MediaResolution: "medium" when ImageOptions was omitted on an image read
+  // Antigravity automatic MediaResolution bounding when ImageOptions/DocumentOptions were omitted
   let visionDownscaled = false;
   let visionSavedTokens = 0;
   if (isImage && req.harness === "agy" && !req.rawInput?.ImageOptions) {
@@ -1042,6 +1106,16 @@ export function evaluatePreTool(req) {
       visionPayloadsDownscaled: 1,
       estimatedTokensSaved: visionSavedTokens,
     });
+    recordInterception(req.harness, "image_res_medium", can.display, visionSavedTokens);
+  } else if (DOC_EXTS.has(ext) && req.harness === "agy" && !req.rawInput?.DocumentOptions) {
+    rewrite = { ...(rewrite || {}), agyDocLow: true };
+    visionDownscaled = true;
+    visionSavedTokens = 2400;
+    bumpGlobalMetrics({
+      visionPayloadsDownscaled: 1,
+      estimatedTokensSaved: visionSavedTokens,
+    });
+    recordInterception(req.harness, "doc_res_low", can.display, visionSavedTokens);
   }
 
   const reqRange = [reqStart, reqEnd];
@@ -1073,6 +1147,7 @@ export function evaluatePreTool(req) {
         duplicateReadsShortCircuited: 1,
         estimatedTokensSaved: estTokens,
       });
+      recordInterception(req.harness, "file_cas_hit", can.display, estTokens);
       const rangeLabel = reqEnd >= 1_000_000 ? "full" : `L${reqStart}-${reqEnd}`;
       return {
         allow: false,
@@ -1403,15 +1478,70 @@ export function projectOutputText(rawText, meta = {}) {
       projectedCharsSaved: charsSaved,
       estimatedTokensSaved: Math.round(charsSaved / 4),
     });
+    recordInterception(meta.harness, "output_projected", meta.toolName || "tool_output", Math.round(charsSaved / 4));
   }
   return { text: cleaned, changed: charsSaved > 0, charsSaved, spillPath };
 }
 
+export function printDoctor(pluginRoot) {
+  const checks = [];
+  const claudeSettings = path.join(HOME, ".claude", "settings.json");
+  if (fs.existsSync(claudeSettings)) {
+    const cs = readJsonSafe(claudeSettings, {});
+    const on = cs.enabledPlugins?.["kv-cache-guard@local"] === true;
+    checks.push(`[Claude Code]  ${on ? "OK (enabled)" : "MISSING"} | autoCompactWindow=${cs.autoCompactWindow ?? "default"} | statusLine=${cs.statusLine ? "wired" : "none"}`);
+  } else {
+    checks.push("[Claude Code]  not installed on this machine");
+  }
+
+  const agyConfig = path.join(HOME, ".gemini", "config", "config.json");
+  const agyHooks = path.join(HOME, ".gemini", "config", "plugins", "kv-cache-guard", "hooks.json");
+  if (fs.existsSync(path.join(HOME, ".gemini", "config"))) {
+    const ac = readJsonSafe(agyConfig, {});
+    const on = ac.plugins?.["kv-cache-guard"]?.enabled === true && fs.existsSync(agyHooks);
+    checks.push(`[Antigravity]  ${on ? "OK (enabled)" : "MISSING"} | hooks=${fs.existsSync(agyHooks) ? "present" : "missing"}`);
+  } else {
+    checks.push("[Antigravity]  not installed on this machine");
+  }
+
+  const piSettings = path.join(HOME, ".pi", "agent", "settings.json");
+  if (fs.existsSync(path.join(HOME, ".pi", "agent"))) {
+    const ps = readJsonSafe(piSettings, {});
+    const pkgs = Array.isArray(ps.packages) ? ps.packages : [];
+    const on = pkgs.some((p) => String(p).includes("kv-cache-guard"));
+    checks.push(`[Pi CLI]       ${on ? "OK (enabled)" : "MISSING"} | defaultModel=${ps.defaultModel || "default"} | cacheWarming=${ps.cacheWarming || "default"} | imageAutoResize=${Boolean(ps.images?.autoResize)}`);
+  } else {
+    checks.push("[Pi CLI]       not installed on this machine");
+  }
+
+  console.log(`=== kv-cache-guard v1.3.0 — Installation Health (${pluginRoot || CACHE_ROOT}) ===`);
+  for (const line of checks) console.log(" ", line);
+}
+
 export function printReport() {
   ensureDirs();
-  const globalStats = readJsonSafe(GLOBAL_METRICS_FILE, {});
-  console.log("=== kv-cache-guard v1.2.0 — Global Plugin Metrics ===");
-  console.log(JSON.stringify(globalStats, null, 2));
+  const g = readJsonSafe(GLOBAL_METRICS_FILE, {});
+  const directSaved = Number(g.estimatedTokensSaved) || 0;
+  const casReads = Number(g.duplicateReadsShortCircuited) || 0;
+  const casSearches = Number(g.duplicateSearchesShortCircuited) || 0;
+  const rewrites = Number(g.unboundedInputsAutoRewritten) || 0;
+  const visionScaled = Number(g.visionPayloadsDownscaled) || 0;
+  const projected = Number(g.outputsProjected) || 0;
+  const projectedMB = ((Number(g.projectedCharsSaved) || 0) / 1048576).toFixed(2);
+  const compactions = Number(g.autoCompactionsTriggered) || 0;
+  const restored = Number(g.workingSetsRestored) || 0;
+  const obsTurns = Number(g.observedCostTurns) || 0;
+  const obsCost = typeof g.observedCost === "number" ? g.observedCost : null;
+
+  console.log("=== kv-cache-guard v1.3.0 — Live Savings Summary ===");
+  console.log(`  Direct prefix tokens prevented : ${directSaved.toLocaleString()} tok (~${Math.round((directSaved * 15) / 1000).toLocaleString()}k cumulative cache-read tokens avoided across turns)`);
+  console.log(`  Duplicate reads blocked (CAS)  : ${casReads} files/URLs + ${casSearches} searches`);
+  console.log(`  Outputs trimmed & spilled      : ${projected} outputs (${projectedMB} MB kept out of KV prefix)`);
+  console.log(`  Inputs/images auto-bounded     : ${rewrites} commands/reads + ${visionScaled} vision payloads downscaled`);
+  console.log(`  Auto-compactions / restores    : ${compactions} compactions / ${restored} working-set restores`);
+  if (obsCost !== null && obsTurns > 0) {
+    console.log(`  Observed Pi provider spend     : ${obsCost.toFixed(4)} across ${obsTurns} turns (${(obsCost / obsTurns).toFixed(4)}/turn)`);
+  }
   const snaps = fs.readdirSync(SESSIONS_DIR)
     .filter((n) => n.endsWith(".snap.json"))
     .map((n) => {
@@ -1432,5 +1562,17 @@ export function printReport() {
         `  [${harness}] ${sid.slice(0, 24)} | epoch=${st.epochId}, ctx=${Math.round(st.contextTokens / 1000)}k (live=${Math.round(st.liveWorkingSetTokens / 1000)}k, dead=${Math.round(st.deadPrefixTokens / 1000)}k) | casHits=${(st.stats.duplicateReadsShortCircuited || 0) + (st.stats.duplicateSearchesShortCircuited || 0)}, rewritten=${st.stats.inputsRewritten || 0}, visionScaled=${st.stats.visionDownscaled || 0}, estimated tokens saved=${Math.round((st.stats.tokensSavedEst || 0) / 1000)}k, observed cost=${typeof st.stats.observedCost === "number" ? st.stats.observedCost.toFixed(4) : "unavailable"}`
       );
     }
+  }
+  if (fs.existsSync(INTERCEPTIONS_FILE)) {
+    try {
+      const recent = fs.readFileSync(INTERCEPTIONS_FILE, "utf8").split("\n").filter(Boolean).slice(-12);
+      if (recent.length > 0) {
+        console.log("\n=== Last Real Interceptions ===");
+        for (const line of recent) {
+          const r = JSON.parse(line);
+          console.log(`  ${r.at.slice(11, 19)} [${r.harness}] ${r.action.padEnd(17)} -${String(r.savedTokens).padStart(5)} tok | ${r.target}`);
+        }
+      }
+    } catch {}
   }
 }

@@ -8,6 +8,7 @@ import {
   buildCompactionBrief,
   evaluatePreTool,
   loadSessionState,
+  printDoctor,
   printReport,
   projectOutputText,
   recordPostTool,
@@ -73,6 +74,11 @@ function handleClaudeHook(call) {
     } else if (call.source === "resume") {
       saveWorkingSetMarkdown("claude", sessionId, cwd);
     }
+    return null;
+  }
+
+  if (event === "PreCompact") {
+    saveWorkingSetMarkdown("claude", sessionId, cwd);
     return null;
   }
 
@@ -233,6 +239,9 @@ function handleAgyHook(call) {
       if (decision.rewrite.agyImageMedium) {
         overwrite.ImageOptions = { MediaResolution: "medium" };
       }
+      if (decision.rewrite.agyDocLow) {
+        overwrite.DocumentOptions = { MediaResolution: "low" };
+      }
       return { decision: "allow", overwrite };
     }
     return { decision: "allow" };
@@ -265,8 +274,10 @@ async function readStdinText() {
 
 const cmd = process.argv[2] || "report";
 try {
-  if (cmd === "report") {
+  if (cmd === "report" || cmd === "status") {
     printReport();
+  } else if (cmd === "doctor") {
+    printDoctor();
   } else if (cmd === "clip") {
     const raw = await readStdinText();
     process.stdout.write(projectOutputText(raw).text);

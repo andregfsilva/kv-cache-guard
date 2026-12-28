@@ -62,7 +62,7 @@ if (fs.existsSync(claudeDir)) {
     {
       scope: "user",
       installPath: PLUGIN_ROOT,
-      version: "1.2.0",
+      version: "1.3.0",
       installedAt: nowIso,
       lastUpdated: nowIso,
     },
@@ -137,3 +137,30 @@ if (fs.existsSync(piAgentDir)) {
 } else {
   console.log("[Pi CLI] ~/.pi/agent not found; skipped.");
 }
+
+// 4. Install global `kv-cache-guard` CLI shim on PATH so `kv-cache-guard` and `kv-cache-guard doctor` work from anywhere
+try {
+  if (process.platform === "win32") {
+    const npmBin = path.join(process.env.APPDATA || path.join(HOME, "AppData", "Roaming"), "npm");
+    if (fs.existsSync(npmBin)) {
+      fs.writeFileSync(
+        path.join(npmBin, "kv-cache-guard.cmd"),
+        `@ECHO off\r\nnode "${PLUGIN_ROOT}\\adapters\\cli.mjs" %*\r\n`,
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(npmBin, "kv-cache-guard"),
+        `#!/bin/sh\nexec node "${PLUGIN_SLASH}/adapters/cli.mjs" "$@"\n`,
+        "utf8"
+      );
+      console.log("[CLI] Installed global command: kv-cache-guard (report | doctor)");
+    }
+  } else {
+    const localBin = path.join(HOME, ".local", "bin");
+    fs.mkdirSync(localBin, { recursive: true });
+    const binPath = path.join(localBin, "kv-cache-guard");
+    fs.writeFileSync(binPath, `#!/usr/bin/env bash\nexec node "${PLUGIN_SLASH}/adapters/cli.mjs" "$@"\n`, { mode: 0o755 });
+    fs.chmodSync(binPath, 0o755);
+    console.log("[CLI] Installed global command:", binPath, "(report | doctor)");
+  }
+} catch {}

@@ -35,10 +35,13 @@ node install.mjs
 
 In Pi, you can also add `"https://github.com/andregfsilva/kv-cache-guard"` directly to `"packages"` in `~/.pi/agent/settings.json` (and run `/kv` in-session to view live epoch metrics).
 
-## Telemetry
+## Verify Installation & Live Savings
+
+`install.mjs` places `kv-cache-guard` on your `PATH` (`%APPDATA%\npm` on Windows, `~/.local/bin` on Linux/macOS):
 
 ```bash
-node adapters/cli.mjs report
+kv-cache-guard doctor   # Check hook/extension registration across Claude Code, Antigravity, and Pi
+kv-cache-guard          # Show live token/byte savings, active session epochs, and recent interceptions
 ```
 
 ## License
